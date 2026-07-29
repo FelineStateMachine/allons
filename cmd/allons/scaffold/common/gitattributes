@@ -1,0 +1,8 @@
+# Generated code is committed, not ignored: gen/registry.go carries the schema
+# hash that peers hard-reject on, so a change to it outside of review would ship
+# a build that silently misinterprets operations (DESIGN.md §5.3).
+#
+# -merge is what makes committing it safe. Git must never attempt a textual
+# merge of generated output — take either side and run `allons generate`, since
+# the content is a pure function of schema/ and queries/ (DESIGN.md §6.5).
+gen/** linguist-generated=true -merge

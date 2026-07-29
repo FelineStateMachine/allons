@@ -1,0 +1,325 @@
+// Package codegen turns a hand-written schema/ directory into everything an
+// Allons application runs on: the consolidated DDL, the numbered forward
+// migrations, the schema registry, and one typed repository package per model.
+//
+// Three properties are load-bearing and are why this is a package rather than a
+// script:
+//
+//   - The draft is recomputed, never appended to. It is always the difference
+//     between the last sealed migration and what schema/ asks for right now, so
+//     renaming a field three times in an afternoon produces one migration
+//     (DESIGN.md §6.4).
+//   - Migrations are additive-only, enforced. A removed field, a renamed
+//     column, or a changed replicated type is refused with the alternative in
+//     the message, which is what makes running an older binary against a newer
+//     database a non-event (DESIGN.md §5.3).
+//   - Output is atomic and mtime-stable. Everything is built in memory first,
+//     and only files whose bytes changed are swapped in — otherwise every save
+//     would invalidate gopls, `go test` caching, and every file watcher over
+//     the whole gen/ tree (DESIGN.md §17.2).
+//
+// The package prints nothing. Diagnostics come back as errors in the framework's
+// house style — one sentence of cause, one of action (DESIGN.md §14.6) — and
+// everything else comes back in Result, so the CLI decides what reaches the
+// terminal.
+package codegen
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"lukechampine.com/blake3"
+
+	"github.com/FelineStateMachine/allons/local"
+)
+
+// Options controls one generation run.
+type Options struct {
+	// Root is the project directory: the one holding schema/, migrations/, and
+	// gen/.
+	Root string
+	// DryRun reports what would change and writes nothing. This is
+	// `allons generate --check`, the CI gate that fails on stale output and so
+	// makes committing generated code safe (DESIGN.md §5.3).
+	DryRun bool
+}
+
+// DraftInfo describes the unsealed migration a run left behind.
+type DraftInfo struct {
+	// Number is the number the draft will take when it is sealed.
+	Number int
+	// Path is the draft's location, relative to Root.
+	Path string
+	// Destructive reports that the dev database was built from a draft this one
+	// does not extend, so it cannot be carried forward. The CLI turns this into
+	// the "dev database reset" message; the generator deliberately prints
+	// nothing itself (DESIGN.md §6.4).
+	Destructive bool
+	// Reasons lists the changes that made it destructive, in the shape
+	// "notes.Note Pinned bool → string".
+	Reasons []string
+}
+
+// Result is what one generation did.
+type Result struct {
+	// Written, Unchanged, and Removed are paths relative to Root. A run that
+	// changed nothing reports everything as Unchanged, and every one of those
+	// files still has the modification time it had before.
+	Written   []string
+	Unchanged []string
+	Removed   []string
+
+	// Draft is non-nil when the schema is ahead of the sealed migrations.
+	Draft *DraftInfo
+
+	// Changes explains every difference from the sealed schema, classified.
+	Changes []Change
+
+	// AppSchemaVersion is the version this build advertises, and Hash is what
+	// peers compare it against.
+	AppSchemaVersion uint32
+	Hash             [32]byte
+}
+
+// Stale reports whether anything on disk differed from what was generated,
+// which is what `--check` fails on.
+func (r Result) Stale() bool { return len(r.Written) > 0 || len(r.Removed) > 0 }
+
+// Generate reads schema/, diffs it against the sealed migrations, and writes
+// gen/ and the draft migration.
+//
+// Nothing reaches disk unless every step succeeds, so a syntax error in
+// schema/note.go leaves the previously generated code — and the application
+// running on it — completely intact.
+func Generate(opts Options) (Result, error) {
+	models, p, err := load(opts.Root)
+	if err != nil {
+		return Result{}, err
+	}
+	if err := refuseForbidden(p); err != nil {
+		return Result{}, err
+	}
+
+	hash := schemaHash(p)
+	set, err := buildFileset(p, models, hash)
+	if err != nil {
+		return Result{}, err
+	}
+
+	w, err := sync(opts.Root, set, opts.DryRun)
+	res := Result{
+		Written:          w.Written,
+		Unchanged:        w.Unchanged,
+		Removed:          w.Removed,
+		Changes:          p.Changes,
+		AppSchemaVersion: p.AppSchemaVersion,
+		Hash:             hash,
+	}
+	if err != nil {
+		return res, err
+	}
+	if p.DraftSQL != "" {
+		res.Draft = &DraftInfo{
+			Number:      p.DraftNumber,
+			Path:        draftPath(p.DraftNumber),
+			Destructive: len(p.Destructive) > 0,
+			Reasons:     p.Destructive,
+		}
+	}
+	return res, nil
+}
+
+// ProtocolCheck explains each difference between the sealed schema and the
+// current one rather than merely classifying it: which field, why it is
+// compatible or requires a bump or is forbidden, and what to do instead
+// (DESIGN.md §6.4).
+//
+// It reports forbidden changes rather than failing on them — that is the whole
+// point of asking.
+func ProtocolCheck(root string) ([]Change, error) {
+	_, p, err := load(root)
+	if err != nil {
+		return nil, err
+	}
+	return p.Changes, nil
+}
+
+// Seal freezes the draft: it takes the next number and the given name, records
+// its SHA-256 in migrations/lock.json, bumps app_schema_version when the change
+// is semantic, and regenerates so that gen/ reflects the sealed state
+// (DESIGN.md §6.4).
+func Seal(root, name string) error {
+	models, p, err := load(root)
+	if err != nil {
+		return err
+	}
+	if err := refuseForbidden(p); err != nil {
+		return err
+	}
+	if p.DraftSQL == "" {
+		return errf("there is no draft migration to seal",
+			"The schema is already in step with migrations/; edit schema/ and regenerate first.")
+	}
+	id := identifier(name)
+	if id == "" || id == "draft" {
+		return errf(fmt.Sprintf("%q is not a usable migration name", name),
+			"Give it a short description of the change, such as `add_tags`.")
+	}
+
+	version := p.AppSchemaVersion
+	minReadable := p.AppSchemaMinReadable
+	if p.Semantic {
+		// A new field changes what an operation means, so the version peers
+		// negotiate on has to move with it. An index-only migration does not
+		// (DESIGN.md §6.3).
+		version++
+		minReadable = 1
+	}
+
+	sql := renderMigration(p.DraftNumber, id, p.DraftStmts, models, version, minReadable)
+	sealedPath := filepath.Join(root, "migrations", fmt.Sprintf("%04d_%s.sql", p.DraftNumber, id))
+	if _, err := os.Stat(sealedPath); err == nil {
+		return errf(fmt.Sprintf("migrations/%04d_%s.sql already exists", p.DraftNumber, id),
+			"Pick a different name, or run `allons schema rebase` if a branch sealed this number first.")
+	}
+	if err := os.WriteFile(sealedPath, []byte(sql), 0o644); err != nil {
+		return errf(fmt.Sprintf("cannot write the sealed migration: %v", err),
+			"Check the migrations directory's permissions.")
+	}
+
+	lock := p.Lock
+	lock.Migrations = append(lock.Migrations, lockEntry{
+		Number:           p.DraftNumber,
+		Name:             id,
+		SHA256:           sha256Hex([]byte(sql)),
+		AppSchemaVersion: version,
+	})
+	encoded, err := renderLock(lock)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(root, "migrations", "lock.json"), encoded, 0o644); err != nil {
+		return errf(fmt.Sprintf("cannot write migrations/lock.json: %v", err),
+			"Check the migrations directory's permissions.")
+	}
+	if p.ExistingDraft != nil {
+		if err := os.Remove(p.ExistingDraft.Path); err != nil {
+			return errf(fmt.Sprintf("cannot remove the sealed draft: %v", err),
+				"Delete it by hand; the sealed migration is already written.")
+		}
+	}
+
+	// Regenerating is not optional: gen/registry.go carries the version and the
+	// hash that just changed.
+	_, err = Generate(Options{Root: root})
+	return err
+}
+
+// load parses schema/ and computes the migration plan.
+func load(root string) ([]local.Model, *plan, error) {
+	models, err := ParseDir(filepath.Join(root, "schema"))
+	if err != nil {
+		return nil, nil, err
+	}
+	p, err := buildPlan(root, models)
+	if err != nil {
+		return nil, nil, err
+	}
+	return models, p, nil
+}
+
+// refuseForbidden turns the plan's forbidden changes into one diagnostic. Every
+// one of them names the alternative, because "you cannot do that" without
+// "do this instead" is where a developer's afternoon goes.
+func refuseForbidden(p *plan) error {
+	bad := p.forbidden()
+	if len(bad) == 0 {
+		return nil
+	}
+	var cause, action strings.Builder
+	cause.WriteString("the schema change is not additive, and migrations are additive-only")
+	for i, c := range bad {
+		if i > 0 {
+			action.WriteString("\n")
+		}
+		fmt.Fprintf(&action, "%s %s — %s", c.Target, c.Detail, c.Reason)
+		if c.Suggest != "" {
+			action.WriteString("\n  " + c.Suggest)
+		}
+	}
+	return errf(cause.String(), action.String())
+}
+
+// schemaHash is BLAKE3 over the canonical descriptor.
+//
+// A draft mixes its own digest in, so that a draft build cannot claim the hash
+// of any sealed build. That is what makes "a draft can only sync with an
+// identical draft" true by construction rather than by policy (DESIGN.md §6.4).
+func schemaHash(p *plan) [32]byte {
+	h := blake3.New(32, nil)
+	s := local.Schema{
+		AppSchemaVersion:     p.AppSchemaVersion,
+		AppSchemaMinReadable: p.AppSchemaMinReadable,
+		Models:               p.Desired,
+	}
+	h.Write([]byte(s.Canonical()))
+	if p.DraftSQL != "" {
+		h.Write([]byte("draft\t" + sha256Hex([]byte(p.DraftSQL)) + "\n"))
+	}
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+func draftPath(number int) string {
+	return fmt.Sprintf("migrations/%04d_draft.sql", number)
+}
+
+// buildFileset produces every byte of one generation. Failures here happen
+// before anything is opened for writing, which is the atomicity guarantee.
+func buildFileset(p *plan, models []local.Model, hash [32]byte) (*fileset, error) {
+	set := newFileset()
+
+	set.add("gen/schema.sql", []byte(schemaSQL(p.desired)))
+
+	registry, err := render("registry.go", registryTemplate, buildRegistry(p, hash))
+	if err != nil {
+		return nil, err
+	}
+	set.add("gen/registry.go", registry)
+
+	for _, m := range models {
+		g := build(m)
+		for _, f := range []struct {
+			name string
+			tmpl string
+		}{
+			{"topic.go", topicTemplate},
+			{"repo.go", repoTemplate},
+			{"update.go", updateTemplate},
+			{"query.go", queryTemplate},
+		} {
+			out, err := render(m.Package+"/"+f.name, f.tmpl, g)
+			if err != nil {
+				return nil, err
+			}
+			set.add("gen/"+m.Package+"/"+f.name, out)
+		}
+	}
+
+	// The migrations are copied under gen/ so that registry.go's //go:embed is
+	// self-contained; migrations/ at the root stays the reviewed original and is
+	// never rewritten from here — a sealed migration is frozen, and silently
+	// restoring one would hide the edit rather than surface it.
+	for _, f := range p.Sealed {
+		set.add("gen/migrations/"+f.filename(), []byte(f.SQL))
+	}
+	if p.DraftSQL != "" {
+		name := fmt.Sprintf("%04d_draft.sql", p.DraftNumber)
+		set.add("migrations/"+name, []byte(p.DraftSQL))
+		set.add("gen/migrations/"+name, []byte(p.DraftSQL))
+	}
+	return set, nil
+}

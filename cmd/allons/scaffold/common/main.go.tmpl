@@ -1,0 +1,62 @@
+// Command {{%.Name%}} is a local-first desktop application.
+//
+// Everything the application is lives in three directories: schema/ declares
+// the data model, app/ holds the handlers, views/ holds the templates. gen/ is
+// generated from schema/ and is safe to delete — `allons generate` puts it back.
+package main
+
+import (
+	"embed"
+	"fmt"
+	"net/http"
+	"os"
+
+	"github.com/FelineStateMachine/allons/local"
+	"github.com/FelineStateMachine/allons/wailsapp"
+	"github.com/wailsapp/wails/v2/pkg/options"
+
+	"{{%.Module%}}/app"
+	"{{%.Module%}}/gen"
+)
+
+//go:embed all:assets
+var assets embed.FS
+
+func main() {
+	err := wailsapp.Run(
+		local.Config{
+			// Reverse-DNS. It names the data directory and derives the sync
+			// protocol identifier, so change it before anyone else installs
+			// this.
+			AppID:  "{{%.AppID%}}",
+			Schema: gen.Schema(),
+			Assets: assets,
+
+			// A factory rather than a prebuilt handler, because handlers need
+			// the *App — workspace creation and switching live there
+			// (DESIGN.md §3.7).
+			Routes: func(a *local.App) http.Handler {
+				return app.Routes(&app.Handlers{App: a})
+			},
+
+			// The default, spelled out so it is discoverable: on first launch,
+			// create a workspace and activate it, so no route ever has to
+			// serve a screen for an application with no data. Applications
+			// where joining someone else's workspace is the primary flow use
+			// local.BuiltinWelcome() or local.CustomBootstrap() instead, and
+			// nothing else changes (DESIGN.md §11.1).
+			Bootstrap: local.AutoWorkspace("Personal"),
+
+			// Empty in a release build, which stores data in the user's
+			// configuration directory. `allons dev` sets this to
+			// .allons/dev/<replica>/ so that a disposable dev database is
+			// never one mistake away from real data (DESIGN.md §6.4).
+			DataDir: os.Getenv("ALLONS_DATA_DIR"),
+		},
+		&options.App{Title: "{{%.Title%}}", Width: 900, Height: 700},
+	)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "{{%.Name%}}:", err)
+		os.Exit(1)
+	}
+}

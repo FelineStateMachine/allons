@@ -1,0 +1,39 @@
+// Package schema declares the application's data model. Nothing here is ever
+// instantiated at runtime — the structs are read once, at build time, by
+// `allons generate`, which emits the typed repositories in gen/ that the
+// application actually uses (DESIGN.md §5.1).
+package schema
+
+import "github.com/FelineStateMachine/allons/local"
+
+//go:generate allons generate ./...
+
+// Note is the example model. Delete it and declare your own; the generator
+// finds models by their `local:` tags, not by filename.
+//
+// The tags are the whole schema language, and each one decides how two
+// concurrent edits merge. Title is `lww` because a scalar has one value and
+// the later write should win. Tags is `orset` because two devices adding
+// different tags offline must both survive — `lww` there would replace the
+// whole slice and lose one device's additions.
+//
+// Getting these right before shipping matters: changing a field's kind after
+// release is a versioned migration of everyone's data, and the generator
+// refuses it (DESIGN.md §6.4). Run `allons schema explain schema.Note.Tags`
+// for which kind fits a field and what the alternatives cost.
+type Note struct {
+	ID    local.ID `local:"id"`
+	Title string   `local:"lww"`
+	Tags  []string `local:"orset"`
+
+	// A tombstone, not a delete. The row stays, flagged, so an undelete
+	// restores a *merged* record rather than a stale one — which is what a
+	// user means by "I deleted it, Bob edited the title, I restored it"
+	// (DESIGN.md §7.3).
+	Deleted bool `local:"tombstone"`
+
+	CreatedAt local.HLC `local:"created"`
+	UpdatedAt local.HLC `local:"updated"`
+}
+
+// +allons:index notes(updated_hlc DESC) where deleted = 0

@@ -1,0 +1,87 @@
+{{/*
+  The layout is split in two because a Go component, not a template, renders
+  between them — see views.Shell. Everything a full page needs and a fragment
+  must not repeat lives here.
+*/}}
+{{define "shell-head"}}<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{%.Title%}}</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/htmx.js" defer></script>
+  <script src="/_allons/bridge.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1>{{%.Title%}}</h1>
+    {{template "new-note-form" .}}
+{{end}}
+
+{{define "shell-tail"}}
+  </main>
+</body>
+</html>
+{{end}}
+
+{{/*
+  The list re-fetches itself whenever a note changes anywhere — another window
+  on this device, or (from v0.1.0) a remote peer. The event is dispatched on
+  document.body by /_allons/bridge.js; the 80ms delay lets a burst of changes
+  collapse into one request.
+
+  The window that *caused* the change does not refresh here: its response
+  already rendered committed state, and the bridge suppresses that window's own
+  echo (DESIGN.md §11.3).
+
+  Every hx- attribute is spelled out rather than inherited. htmx v4 does not
+  inherit by default, and relying on an ancestor across a swap boundary is how
+  fragments quietly stop working.
+*/}}
+{{define "note-list"}}
+<section id="notes"
+         hx-get="/notes"
+         hx-trigger="local:notes-changed from:body delay:80ms"
+         hx-swap="outerHTML">
+  {{if not .Notes}}
+    <p class="empty">No notes yet.</p>
+  {{end}}
+  {{range .Notes}}{{template "note-card" .}}{{end}}
+</section>
+{{end}}
+
+{{define "note-card"}}
+<article id="note-{{.ID}}" class="note">
+  <form hx-put="/notes/{{.ID}}" hx-target="#note-{{.ID}}" hx-swap="outerHTML">
+    <input name="title" value="{{.Title}}" aria-label="Title">
+    <button type="submit">Save</button>
+  </form>
+  <ul class="tags">{{range .Tags}}<li>{{.}}</li>{{end}}</ul>
+  <button hx-delete="/notes/{{.ID}}" hx-target="#note-{{.ID}}" hx-swap="outerHTML">Delete</button>
+</article>
+{{end}}
+
+{{define "new-note-form"}}
+<form id="new-note" hx-post="/notes" hx-target="#notes" hx-swap="outerHTML">
+  <input name="title" placeholder="Title" aria-label="New note title" required>
+  <input name="tags" placeholder="tags, comma separated" aria-label="Tags">
+  <button type="submit">Add</button>
+</form>
+{{end}}
+
+{{/*
+  Rendered as the 422 body when validation fails, so the failing input is
+  marked without the page reloading. The codes come from local.ValidationError
+  and are stable; the wording is the application's, which is why this template
+  lives here rather than in the framework.
+*/}}
+{{define "note-errors"}}
+<form id="new-note" hx-post="/notes" hx-target="#notes" hx-swap="outerHTML">
+  <input name="title" placeholder="Title" aria-label="New note title" required
+         {{if .Has "title"}}aria-invalid="true"{{end}}>
+  {{if .Has "title"}}<p data-error="title">A title is required.</p>{{end}}
+  <input name="tags" placeholder="tags, comma separated" aria-label="Tags">
+  <button type="submit">Add</button>
+</form>
+{{end}}

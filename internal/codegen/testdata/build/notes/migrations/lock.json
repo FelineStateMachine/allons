@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "migrations": [
+    {"number":1,"name":"init","sha256":"d036de596bba7a34451c0bbd0bb86094410a038fa0c2361a2cefce11ad5f9abd","app_schema_version":1,"released":false}
+  ]
+}

@@ -1,0 +1,33 @@
+{{/*
+  The layout is split in two because a Go component, not a template, renders
+  between them — see views.Shell. Everything a full page needs and a fragment
+  must not repeat lives here.
+*/}}
+{{define "shell-head"}}<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{%.Title%}}</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/htmx.js" defer></script>
+  <script src="/_allons/bridge.js" defer></script>
+</head>
+<body>
+  <main>
+{{end}}
+
+{{define "shell-tail"}}
+  </main>
+</body>
+</html>
+{{end}}
+
+{{define "home"}}
+<h1>{{%.Title%}}</h1>
+<p>Workspace: {{.}}</p>
+<p class="empty">
+  Declare a model in <code>schema/</code>, add a handler in <code>app/</code>,
+  and run <code>allons dev</code>.
+</p>
+{{end}}

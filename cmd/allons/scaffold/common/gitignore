@@ -1,0 +1,18 @@
+# A draft migration is one machine's scratch space, rewritten in place on every
+# regeneration. Only a sealed migration enters version control, which removes
+# the largest category of merge conflict before it exists (DESIGN.md §6.5).
+#
+# Unanchored on purpose: the generator keeps a copy under gen/migrations/ so
+# that registry.go's //go:embed is self-contained, and an anchored pattern
+# would ignore the original while committing the copy.
+**/migrations/*_draft.sql
+
+# Per-project dev state written by `allons new` and `allons dev`: the manifest
+# that answers "which replica", and the disposable dev databases themselves.
+.allons/
+
+# Build output
+/dist/
+/bin/
+
+.DS_Store

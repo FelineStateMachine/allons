@@ -1,0 +1,40 @@
+// Package app holds the application's handlers. This is the whole application
+// surface: no goroutine management, no channel plumbing, no protocol code
+// (DESIGN.md §4.4).
+package app
+
+import (
+	"net/http"
+
+	"github.com/FelineStateMachine/allons/local"
+	"github.com/FelineStateMachine/allons/local/web"
+
+	"{{%.Module%}}/views"
+)
+
+// Handlers holds whatever the application needs. It carries the *App because
+// workspace creation and switching live there, which is why Config.Routes is a
+// factory rather than a prebuilt handler (DESIGN.md §3.7).
+type Handlers struct {
+	App *local.App
+}
+
+// Routes is what Config.Routes returns. Routes are unprefixed because they
+// operate on the active workspace — the one the window is showing (DESIGN.md
+// §11.1).
+func Routes(h *Handlers) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("GET /", web.Handler(h.Home))
+	return mux
+}
+
+// Home renders the one page. web.Handler is what turns the returned error into
+// a status and a fragment, so a handler never imports net/http status codes
+// (DESIGN.md §3.4).
+func (h *Handlers) Home(w http.ResponseWriter, r *http.Request) error {
+	// Resolved, authorized, and open. It is unused until the first model is
+	// declared in schema/, and it is fetched here so that the shape of a real
+	// handler is visible from the first line written.
+	ws := local.WorkspaceFrom(r.Context())
+	return web.Render(w, r, views.Shell, views.Home(ws.Name()))
+}

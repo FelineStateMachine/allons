@@ -1,0 +1,100 @@
+/* Deliberately plain. The example exists to demonstrate the framework's
+   authoring surface, and an elaborate stylesheet would obscure how little
+   application code there is. */
+
+:root {
+  color-scheme: light dark;
+  --gap: 0.75rem;
+  --border: color-mix(in srgb, currentColor 20%, transparent);
+}
+
+body {
+  font: 16px/1.5 system-ui, sans-serif;
+  margin: 0;
+}
+
+main {
+  max-width: 46rem;
+  margin: 0 auto;
+  padding: var(--gap);
+}
+
+h1 {
+  font-size: 1.4rem;
+}
+
+#new-note {
+  display: flex;
+  gap: var(--gap);
+  margin-bottom: 1.5rem;
+}
+
+#new-note input {
+  flex: 1;
+}
+
+input,
+textarea,
+button {
+  font: inherit;
+  padding: 0.4rem 0.6rem;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+.note {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: var(--gap);
+  margin-bottom: var(--gap);
+}
+
+/* Pinned notes sort first; the marker makes the ordering legible rather than
+   mysterious. */
+.note[data-pinned="true"] {
+  border-left-width: 4px;
+}
+
+.note form {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.note textarea {
+  min-height: 4rem;
+  resize: vertical;
+}
+
+.tags {
+  display: flex;
+  gap: 0.4rem;
+  list-style: none;
+  padding: 0;
+  margin: 0.5rem 0 0;
+  font-size: 0.85rem;
+  opacity: 0.75;
+}
+
+.empty {
+  opacity: 0.6;
+}
+
+[data-error],
+[aria-invalid="true"] {
+  color: #b00020;
+  border-color: #b00020;
+}
+
+/* The framework's own error fragments (403, 422, 503, 500) all carry this
+   class, so one rule covers every one of them. */
+.allons-error {
+  border: 1px solid #b00020;
+  border-radius: 6px;
+  padding: var(--gap);
+}

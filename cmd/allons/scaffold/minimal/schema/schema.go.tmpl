@@ -1,0 +1,23 @@
+// Package schema declares the application's data model. Nothing here is ever
+// instantiated at runtime — the structs are read once, at build time, by
+// `allons generate`, which emits the typed repositories in gen/ that the
+// application actually uses (DESIGN.md §5.1).
+//
+// It is empty because this project was scaffolded with --minimal. Declare a
+// struct whose fields carry `local:` tags and the generator will find it; the
+// tags are the whole signal, and the filename carries no meaning.
+//
+//	type Note struct {
+//		ID        local.ID  `local:"id"`
+//		Title     string    `local:"lww"`
+//		Tags      []string  `local:"orset"`
+//		Deleted   bool      `local:"tombstone"`
+//		CreatedAt local.HLC `local:"created"`
+//		UpdatedAt local.HLC `local:"updated"`
+//	}
+//
+// `allons schema explain schema.Note.Tags` says which kind fits a field and
+// what the alternatives cost.
+package schema
+
+//go:generate allons generate ./...

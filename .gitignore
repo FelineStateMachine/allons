@@ -1,0 +1,19 @@
+# Draft migrations are one machine's scratch space and are never committed
+# (DESIGN.md §6.5). Only a sealed migration enters version control, which
+# removes the largest category of merge conflict before it exists.
+#
+# Unanchored on purpose: the generator keeps a copy under gen/migrations/ so
+# that registry.go's //go:embed is self-contained, and the anchored form
+# DESIGN.md §5.1 sketches would ignore the original while committing the copy.
+**/migrations/*_draft.sql
+
+# Per-project dev session state written by `allons dev` and `allons new`.
+.allons/
+
+# Build output. `go build ./cmd/allons` drops a binary named after the package
+# in whatever directory it is run from, and the repo root is the usual one.
+/allons
+/dist/
+/bin/
+
+.DS_Store
