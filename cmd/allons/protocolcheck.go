@@ -5,6 +5,8 @@ import (
 	"strings"
 
 	"github.com/FelineStateMachine/allons/internal/codegen"
+	"github.com/FelineStateMachine/allons/local"
+	"github.com/FelineStateMachine/allons/local/wire"
 )
 
 // `allons protocol-check` explains each change rather than merely classifying
@@ -21,10 +23,20 @@ const reasonWrap = 92
 
 func cmdProtocolCheck(e *env, args []string) int {
 	c := newFlags(e, "protocol-check")
+	var vocabulary bool
+	c.BoolVar(&vocabulary, "vocabulary", false, "print the frozen wire vocabulary and exit")
 	if !c.parse(args) {
 		return exitUsage
 	}
 	u := c.ui(e)
+
+	// The vocabulary is a property of the framework, not of a project, so this
+	// answers without needing one — it is the reference an author checks before
+	// naming a table, and being unable to run it outside a project would defeat
+	// that.
+	if vocabulary {
+		return printVocabulary(u)
+	}
 
 	proj, err := c.project(e)
 	if err != nil {
@@ -67,6 +79,62 @@ func cmdProtocolCheck(e *env, args []string) int {
 		"protocol check failed", plural(forbidden, "forbidden change"),
 	}, sep))
 	return exitFailed
+}
+
+// printVocabulary lists the wire strings frozen at v0.1.0, marking which ones
+// this build actually reduces and which milestone brings the rest.
+//
+// The unimplemented ones matter more than the implemented ones, which is why
+// they are not hidden. A kind that is frozen but not yet reduced is quarantined
+// on arrival (DESIGN.md §10.2) — it verifies and forwards, so the mesh carries
+// it, and nothing applies it. Knowing that is the difference between "the peer
+// is broken" and "the peer is older than this feature".
+func printVocabulary(u *ui) int {
+	kinds := local.FrameworkVocabulary()
+
+	if u.asJSON {
+		rows := make([]map[string]any, 0, len(kinds))
+		for _, k := range kinds {
+			rows = append(rows, map[string]any{
+				"kind": k.Kind, "implemented": k.Implemented, "milestone": k.Milestone,
+			})
+		}
+		u.emit("vocabulary", map[string]any{
+			"kinds":      rows,
+			"features":   wire.Features,
+			"verbs":      local.DomainVerbs,
+			"reserved":   local.ReservedNamespaces(),
+			"exit":       exitOK,
+			"frozen_at":  local.VocabularyFrozenAt,
+			"max_kind":   local.MaxKindLen,
+			"replica":    wire.ReplicaClassFull,
+			"kind_count": len(kinds),
+		})
+		return exitOK
+	}
+
+	width := 0
+	for _, k := range kinds {
+		if len(k.Kind) > width {
+			width = len(k.Kind)
+		}
+	}
+	fmt.Fprintf(u.out, "framework operation kinds  (frozen at %s)\n\n", local.VocabularyFrozenAt)
+	for _, k := range kinds {
+		status := "reduced"
+		if !k.Implemented {
+			status = "quarantined until " + k.Milestone
+		}
+		fmt.Fprintf(u.out, "  %-*s  %s\n", width, k.Kind, status)
+	}
+	fmt.Fprintf(u.out, "\napplication kinds          <table>.{%s}\n",
+		strings.Join(local.DomainVerbs, ","))
+	fmt.Fprintf(u.out, "reserved namespaces        %s\n",
+		strings.Join(local.ReservedNamespaces(), ", "))
+	fmt.Fprintf(u.out, "negotiable features        %s\n", strings.Join(wire.Features, ", "))
+	fmt.Fprintf(u.out, "replica class              %s\n", wire.ReplicaClassFull)
+	fmt.Fprintf(u.out, "kind length limit          %d bytes\n", local.MaxKindLen)
+	return exitOK
 }
 
 // renderChanges lays out the three-column table from DESIGN.md §6.4: what

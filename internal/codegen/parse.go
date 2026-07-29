@@ -407,6 +407,21 @@ func metaPrefix(f local.Field) string { return snake(f.Name) }
 func (p *schemaParser) validateModel(file string, m local.Model) error {
 	line := func(field string) int { return p.at(m.Name + "." + field).Line }
 
+	// The table name is the operation namespace: a model in `notes` emits
+	// `notes.create`. Six namespaces belong to the framework and were frozen at
+	// v0.1.0, so a model that claimed one would emit operations whose kind
+	// already means something else on every replica in the mesh — and unlike a
+	// name collision in generated Go, that one does not surface as a build
+	// failure anywhere. It surfaces as a peer reducing the wrong thing.
+	if local.ReservedNamespace(m.Table) {
+		return at(file, p.at(m.Name).Line,
+			fmt.Sprintf("model %s would use the operation namespace %q, which the framework owns",
+				m.Name, m.Table),
+			fmt.Sprintf("Its operations would be named %s.create, which is already framework vocabulary.\n"+
+				"Rename the table with +allons:model table=... — the struct can keep its name.\n"+
+				"Reserved: %s.", m.Table, strings.Join(local.ReservedNamespaces(), ", ")))
+	}
+
 	var ids, created, updated, tombstones []local.Field
 	for _, f := range m.Fields {
 		switch f.Kind {

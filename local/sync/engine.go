@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"slices"
+	"strings"
 	stdsync "sync"
 	"time"
 
@@ -229,6 +231,22 @@ type Engine struct {
 
 // New builds an engine. It touches neither the network nor the log.
 func New(opts Options) (*Engine, error) {
+	// Advertising a feature string that is not in the frozen set is refused here
+	// because the wire will not refuse it. Features negotiate by intersection
+	// (DESIGN.md §10.1), so `blobz` matches nothing, no peer complains, and the
+	// symptom is a feature that quietly never turns on — indistinguishable from
+	// every peer being too old. An unknown string is far more likely a typo than
+	// a feature from the future, and a feature from the future belongs in
+	// wire.Features first.
+	//
+	// Checked before the wiring below because it is a statement about a literal
+	// list, not about anything this engine is connected to.
+	for _, f := range opts.Features {
+		if !slices.Contains(wire.Features, f) {
+			return nil, fmt.Errorf("sync: %q is not a known feature; this build knows %s",
+				f, strings.Join(wire.Features, ", "))
+		}
+	}
 	if opts.Log == nil {
 		return nil, errors.New("sync: Options.Log is required")
 	}

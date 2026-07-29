@@ -373,6 +373,18 @@ func (r syntheticReplica) sign(t *testing.T, ws *Workspace, seq uint64, n int64)
 	return env
 }
 
+// signKind is sign for a caller that cares which kind is on the envelope rather
+// than which payload it carries.
+func (r syntheticReplica) signKind(t *testing.T, ws *Workspace, seq uint64, kind string) oplog.Envelope {
+	t.Helper()
+	env := r.sign(t, ws, seq, int64(seq))
+	env.Kind = kind
+	if err := env.Sign(r.priv); err != nil { // re-sign: the kind is signed input
+		t.Fatal(err)
+	}
+	return env
+}
+
 // ── helpers ─────────────────────────────────────────────────────────────────
 
 // authoredElsewhere builds an envelope signed by a *different* replica, so
@@ -415,6 +427,93 @@ func TestEmitRejectsAMalformedKind(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "kind") {
 		t.Errorf("error should name the problem, got: %v", err)
+	}
+}
+
+// An application cannot author framework vocabulary.
+//
+// The failure this prevents is delayed rather than immediate, which is what
+// makes it worth a test: `auth.grant` has no reducer today, so an emitted one
+// would be *quarantined* — stored unapplied and forwarded to peers, signed by
+// this replica. It does nothing until v0.2.0 ships a membership reducer, at
+// which point every peer that receives it grants membership. So the refusal has
+// to be at the authoring boundary, and it has to be checked, because nothing
+// downstream of here can tell that operation from a real one.
+func TestEmitRefusesFrameworkVocabulary(t *testing.T) {
+	ctx := context.Background()
+	_, ws := emitTestApp(t)
+
+	for _, kind := range FrameworkKinds {
+		err := ws.Commit(ctx, func(tx *Tx) error {
+			_, err := tx.Emit(kind, encodeInc(1))
+			return err
+		})
+		if err == nil {
+			t.Fatalf("Emit(%q) was accepted; an application must not author framework operations", kind)
+		}
+		var rej *RejectError
+		if !errors.As(err, &rej) {
+			t.Fatalf("Emit(%q) should be a rejection, got %T: %v", kind, err, err)
+		}
+		if rej.Reason != ReasonUnauthorized {
+			t.Errorf("Emit(%q) reason = %q, want %q", kind, rej.Reason, ReasonUnauthorized)
+		}
+		if !strings.Contains(err.Error(), kind) {
+			t.Errorf("error should name the kind, got: %v", err)
+		}
+	}
+
+	// The refusal must not have cost the operation log anything: a refused emit
+	// happens before the sequence number is claimed, so a subsequent legitimate
+	// emit gets seq 1 and not seq 11.
+	if err := ws.Commit(ctx, func(tx *Tx) error {
+		_, err := tx.Emit("counter.inc", encodeInc(1))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var seq int64
+	if err := ws.Read().QueryRowContext(ctx,
+		`SELECT MIN(seq) FROM ops WHERE replica_id = ?`, ws.impl.replicaID).Scan(&seq); err != nil {
+		t.Fatal(err)
+	}
+	if seq != 1 {
+		t.Errorf("first surviving operation has seq %d, want 1 — a refused emit consumed "+
+			"sequence numbers, which leaves permanent gaps a peer will wait on", seq)
+	}
+}
+
+// FrameworkVocabulary's Implemented flag has to match what actually happens to
+// an inbound operation of that kind.
+//
+// The flag is otherwise a hand-maintained boolean that starts out false for all
+// ten kinds and stays false until somebody remembers to change it — and the
+// person who forgets is the person implementing membership at v0.2.0, at which
+// point `protocol-check` reports "quarantined until v0.2.0" for a kind that this
+// build reduces. So the flag is checked against the behaviour: a kind marked
+// unimplemented must quarantine, and one marked implemented must not.
+//
+// When this fails during a later milestone, the fix is to flip the flag, and the
+// failure is the reminder.
+func TestVocabularyStatusMatchesBehaviour(t *testing.T) {
+	ctx := context.Background()
+	_, ws := emitTestApp(t)
+	author := newSyntheticReplica(t)
+
+	for i, status := range FrameworkVocabulary() {
+		outcome, err := ws.Apply(ctx, author.signKind(t, ws, uint64(i+1), status.Kind))
+		if err != nil {
+			t.Fatalf("apply %s: %v", status.Kind, err)
+		}
+		switch {
+		case status.Implemented && outcome == Quarantined:
+			t.Errorf("%s is marked implemented but quarantined — either the reducer is not "+
+				"registered or the flag is wrong", status.Kind)
+		case !status.Implemented && outcome != Quarantined:
+			t.Errorf("%s is marked unimplemented but this build %v it. Set Implemented on "+
+				"its KindStatus: protocol-check currently tells operators it is quarantined "+
+				"until %s.", status.Kind, outcome, status.Milestone)
+		}
 	}
 }
 

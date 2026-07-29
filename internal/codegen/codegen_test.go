@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/FelineStateMachine/allons/local"
 )
 
 // ── fixtures ────────────────────────────────────────────────────────────────
@@ -851,4 +853,61 @@ type %s struct {
 			}
 		})
 	}
+}
+
+// A model may not claim one of the six namespaces the wire vocabulary froze at
+// v0.1.0.
+//
+// This failure mode is worse than the name collision above, which is why it gets
+// its own check: a model in the `auth` namespace generates `auth.create` and
+// `auth.delete`, which compile fine and travel fine, and mean something else on
+// every peer. The generator is the only place that can catch it, because by the
+// time the operation is on the wire the name is already ambiguous.
+func TestReservedNamespacesAreRefusedByTheGenerator(t *testing.T) {
+	t.Parallel()
+
+	for _, ns := range local.ReservedNamespaces() {
+		t.Run(ns, func(t *testing.T) {
+			t.Parallel()
+			root := project(t, fmt.Sprintf(`package schema
+
+import "github.com/FelineStateMachine/allons/local"
+
+// +allons:model table=%s
+type Thing struct {
+	ID    local.ID `+"`"+`local:"id"`+"`"+`
+	Title string   `+"`"+`local:"lww"`+"`"+`
+}
+`, ns))
+
+			_, err := Generate(Options{Root: root})
+			if err == nil {
+				t.Fatalf("table %q was accepted; its operations would collide with framework vocabulary", ns)
+			}
+			msg := err.Error()
+			for _, want := range []string{ns, ns + ".create", "+allons:model table="} {
+				if !strings.Contains(msg, want) {
+					t.Errorf("error should mention %q so the collision and the fix are both visible:\n%s", want, msg)
+				}
+			}
+			if !strings.Contains(msg, "schema/note.go:") {
+				t.Errorf("error should name the file and line:\n%s", msg)
+			}
+		})
+	}
+
+	// The check must be an exact match on the namespace, not a prefix: `authors`
+	// is a perfectly ordinary model and `authors.create` collides with nothing.
+	t.Run("authors is allowed", func(t *testing.T) {
+		t.Parallel()
+		root := project(t, "package schema\n\n"+
+			"import \"github.com/FelineStateMachine/allons/local\"\n\n"+
+			"type Author struct {\n"+
+			"\tID   local.ID `local:\"id\"`\n"+
+			"\tName string   `local:\"lww\"`\n"+
+			"}\n")
+		if _, err := Generate(Options{Root: root}); err != nil {
+			t.Fatalf("model Author (table authors) should generate: %v", err)
+		}
+	})
 }

@@ -301,3 +301,39 @@ func TestDecodingArbitraryBytesNeverPanics(t *testing.T) {
 		}
 	}
 }
+
+// The negotiable feature strings and the replica class are frozen at v0.1.0.
+//
+// They are spelled out here as literals rather than compared to the constants,
+// because a test that references the constant would still pass if somebody
+// changed the constant's value — and the value is what goes in the HELLO frame.
+// A peer that advertises "blob" where its counterpart expects "blobs" simply
+// never negotiates the feature, silently, on one side only.
+func TestFrozenFeatureStrings(t *testing.T) {
+	for name, pair := range map[string][2]string{
+		"FeatureBlobs":      {FeatureBlobs, "blobs"},
+		"FeatureSnapshots":  {FeatureSnapshots, "snapshots"},
+		"FeatureZstd":       {FeatureZstd, "zstd"},
+		"FeatureBlobMirror": {FeatureBlobMirror, "blob-mirror"},
+	} {
+		if pair[0] != pair[1] {
+			t.Errorf("%s = %q, want %q — this string is negotiated with peers already "+
+				"in the field", name, pair[0], pair[1])
+		}
+	}
+	if ReplicaClassFull != "full" {
+		t.Errorf("ReplicaClassFull = %q, want %q", ReplicaClassFull, "full")
+	}
+	if len(Features) != 4 {
+		t.Errorf("Features has %d entries, the frozen set has 4. A new feature string is "+
+			"safe to add — the intersection simply grows (DESIGN.md §10.1) — but it has to "+
+			"be a decision, with an absence behaviour defined before it ships.", len(Features))
+	}
+	seen := map[string]bool{}
+	for _, f := range Features {
+		if seen[f] {
+			t.Errorf("Features lists %q twice", f)
+		}
+		seen[f] = true
+	}
+}

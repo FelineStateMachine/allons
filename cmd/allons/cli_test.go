@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/FelineStateMachine/allons/internal/codegen"
+	"github.com/FelineStateMachine/allons/local"
 )
 
 // The tests drive the CLI in-process through runIn, which takes the working
@@ -261,6 +262,8 @@ func TestJSONCarriesStableKeys(t *testing.T) {
 		{"explain", []string{"schema", "explain", "Note.Tags", "--json"}, []string{"event", "suggested", "why", "instead", "also"}},
 		{"schema status", []string{"schema", "seal", "--status", "--json"}, []string{"event"}},
 		{"protocol-check", []string{"protocol-check", "--json"}, []string{"event", "changes", "forbidden"}},
+		{"protocol-check --vocabulary", []string{"protocol-check", "--vocabulary", "--json"},
+			[]string{"event", "kinds", "features", "reserved", "verbs", "frozen_at"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -272,6 +275,29 @@ func TestJSONCarriesStableKeys(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The vocabulary listing answers without a project.
+//
+// It is the reference an author consults *before* naming a table — often before
+// there is a project at all — and it describes the framework rather than any
+// application, so requiring a module root would make it useless exactly when it
+// is most wanted.
+func TestVocabularyNeedsNoProject(t *testing.T) {
+	t.Parallel()
+	res := cli(t, t.TempDir(), "protocol-check", "--vocabulary")
+	if res.Code != exitOK {
+		t.Fatalf("exited %d outside a project\n%s", res.Code, res.Err)
+	}
+	for _, want := range append(local.FrameworkKinds,
+		"auth, epoch, data, policy, sync, blob", // the reserved list, so a rename is possible
+		local.VocabularyFrozenAt,                // the freeze is dated
+		"v0.2.0",                                // and unimplemented kinds name their milestone
+	) {
+		if !strings.Contains(res.Out, want) {
+			t.Errorf("listing omits %q:\n%s", want, res.Out)
+		}
 	}
 }
 

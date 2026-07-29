@@ -79,7 +79,26 @@ const (
 	// default in v1 — a decompressor fed by an unauthenticated peer is a
 	// resource-exhaustion surface that needs the bounds in §8.4 first.
 	FeatureZstd = "zstd"
+	// FeatureBlobMirror advertises that this replica stores blobs over
+	// EagerBlobMax on behalf of the workspace (§8.5), which is what makes a
+	// headless mirror worth dialing. Absent: large blobs are fetched lazily
+	// from whoever has them.
+	FeatureBlobMirror = "blob-mirror"
 )
+
+// Features is every feature string this build knows, whether or not it
+// advertises them. It is the frozen set: a peer that offers something not on
+// this list is offering a feature from a later version, which HELLO ignores
+// rather than refuses, because features are strictly additive (§10.1).
+//
+// These strings are frozen at v0.1.0 along with the rest of the wire
+// vocabulary; `local/vocabulary.go` explains what that costs to change.
+var Features = []string{
+	FeatureBlobs,
+	FeatureSnapshots,
+	FeatureZstd,
+	FeatureBlobMirror,
+}
 
 // lengthPrefix is the u32be that precedes every frame (DESIGN.md §8.1). Big
 // endian because it is what every framing format on the wire uses and a reader

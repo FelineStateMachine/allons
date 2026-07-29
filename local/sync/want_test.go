@@ -3,6 +3,7 @@ package sync
 import (
 	"bytes"
 	"crypto/ed25519"
+	"strings"
 	"testing"
 
 	"github.com/FelineStateMachine/allons/local/oplog"
@@ -325,4 +326,29 @@ func TestWriteOpsSplitsByBothCountAndBytes(t *testing.T) {
 			}
 		}
 	})
+}
+
+// A typo in our own advertised feature list is refused at construction.
+//
+// Nothing downstream can catch it: features negotiate by intersection, so an
+// unknown string matches nothing on every peer, and the result is a capability
+// that never turns on with no error anywhere. That is indistinguishable from
+// "every peer is older than this feature", which is the diagnosis somebody would
+// otherwise spend an afternoon reaching.
+func TestEngineRefusesAnUnknownAdvertisedFeature(t *testing.T) {
+	_, err := New(Options{Features: []string{wire.FeatureBlobs, "blobz"}})
+	if err == nil {
+		t.Fatal("advertising an unknown feature was accepted")
+	}
+	if !strings.Contains(err.Error(), "blobz") || !strings.Contains(err.Error(), wire.FeatureBlobs) {
+		t.Errorf("error should name the typo and the known set, got: %v", err)
+	}
+
+	// Every frozen feature must be advertisable, or the check refuses something
+	// legitimate. These Options are otherwise empty, so New still fails — on the
+	// missing log, which is the point: the complaint must not be about features.
+	_, err = New(Options{Features: wire.Features})
+	if err == nil || strings.Contains(err.Error(), "not a known feature") {
+		t.Errorf("the frozen feature set must be advertisable, got: %v", err)
+	}
 }

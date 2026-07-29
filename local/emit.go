@@ -34,6 +34,29 @@ func (tx *Tx) Emit(kind string, payload []byte) (OpID, error) {
 	if err := oplog.ValidateKind(kind); err != nil {
 		return OpID{}, err
 	}
+	// Application code may not author framework vocabulary.
+	//
+	// Without this the hole is quiet and it widens with time: `auth.grant` has no
+	// reducer today, so emitting one is stored unapplied at step 3 below — and
+	// quarantine *forwards*. The operation is signed by this replica, so at
+	// v0.2.0, when peers do have a membership reducer, they would reduce an
+	// application-authored grant as a real one. The freeze is what makes that
+	// predictable enough to close now rather than discover then.
+	if FrameworkKind(kind) {
+		return OpID{}, Reject(ReasonUnauthorized,
+			fmt.Sprintf("%s is framework vocabulary and cannot be emitted by an application"+
+				"\n  The %s namespace is reserved (see `allons protocol-check --vocabulary`).",
+				kind, KindNamespace(kind)))
+	}
+	return tx.emitAny(kind, payload)
+}
+
+// emitAny is Emit without the reserved-namespace refusal, for the framework's
+// own operations. It exists so that there is exactly one authoring path — the
+// framework's membership and epoch operations must be signed, logged and reduced
+// by the same code an application's are, or "one reducer" holds for inbound
+// operations and not for ours.
+func (tx *Tx) emitAny(kind string, payload []byte) (OpID, error) {
 	if max := tx.ws.app.limits.MaxOpPayload; len(payload) > max {
 		return OpID{}, Reject(ReasonPayloadTooLarge,
 			fmt.Sprintf("%s payload is %d bytes, over the %d-byte limit", kind, len(payload), max))
