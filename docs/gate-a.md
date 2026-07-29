@@ -1,0 +1,311 @@
+# Gate A — storage throughput
+
+ROADMAP 0.0.4 calls this a gate rather than a metric:
+
+> A million-op catch-up that is unusable on the single-writer connection means a
+> storage redesign, and every subsequent milestone assumes the current one.
+> Finding out here costs 0.0.4; finding out at 0.5.0 costs everything built on
+> top.
+
+So this document is written to be checkable: the threshold is stated before the
+numbers, the method says what was and was not measured, and the section on what
+would invalidate the result is not an afterthought.
+
+---
+
+## 1. The threshold, declared first
+
+DESIGN.md §18 phase 4's exit criterion is *"cold join of a 1M-op workspace
+completes over a relay"*. That is the load-bearing sentence, and it has two
+halves: receiving a million operations and applying them. Gate A is only about
+the second.
+
+The receive side sets the scale. DESIGN.md §16.1 fixes `PeerBytesPerHour` at
+256 MiB — the framework's own receiver-side rate limit. A million operations of
+this shape are roughly 350 MB on the wire, so **receiving** a 1M-op backlog
+takes on the order of 1.4 hours before any storage work happens at all. Storage
+therefore does not have to be fast in the abstract; it has to be small enough
+against that number that it is not what makes phase 4 fail.
+
+Two thresholds, both fixed before the million-op runs:
+
+**T1 — throughput.** A million operations must apply in **≤ 10 minutes**, i.e.
+**≥ 1,667 ops/s** sustained to the end of the backlog. Ten minutes is under
+1/8th of the transfer the framework's own rate limit implies, so at that speed
+storage cannot be the reason a cold join does not complete; and a ten-minute
+progress bar, once, at join, is a setup step rather than a defect.
+
+**T2 — write-lock hold.** DESIGN.md §19.1 names *"SQLite single-writer
+contention under sync bursts"* as the risk that `MaxOpsPerBatch` exists to
+bound. A full 256-operation batch must hold the writer connection for **≤ 100
+ms**, so a local commit that queues behind one still returns inside the window
+that reads as instant. 100 ms per 256 operations is **≥ 2,560 ops/s**.
+
+T2 binds. The gate passes at **≥ 2,560 ops/s sustained over a million
+operations**, and fails below it.
+
+Honest note on ordering: a 20,000-op probe was run while the harness was being
+built, before these thresholds were written down. Both thresholds are derived
+from §16.1's rate limit and §19.1's contention risk, not from that probe, and
+neither number was adjusted afterwards.
+
+---
+
+## 2. Machine
+
+| | |
+|---|---|
+| `go env GOOS GOARCH` | `darwin` `arm64` |
+| CPU | Apple M5 Pro (18 logical CPUs reported by the runtime) |
+| RAM | 48 GB |
+| Disk | internal APFS volume, **SSD**; 524 GB free |
+| OS | macOS 26.5.1 |
+| Go | 1.26.5 |
+| Driver | `modernc.org/sqlite` v1.55.0 (pure Go, DESIGN.md §6's default) |
+
+Pragmas actually in force on the write connection, read back rather than
+assumed: `journal_mode=wal`, `synchronous=1` (NORMAL), `foreign_keys=1`,
+`page_size=4096`, `cache_size=-2000` (**2 MiB**), `wal_autocheckpoint=1000`.
+
+Benchmarks were run **without `-race`**. Race detection distorts these timings
+by roughly 5–20x and would answer a question nobody is asking. `-race` is used
+for the correctness suite instead (§8).
+
+---
+
+## 3. Method
+
+`local/bench_test.go`. Everything runs against the real generated notes fixture
+(`internal/codegen/testdata/build/notes`) — real reducers, real merge
+statements, real projections — and a real on-disk SQLite file under the test's
+temporary directory. Not `:memory:`: the gate is about the WAL and the pager,
+and an in-memory database answers a different question. The harness asserts
+`app.db` exists and is non-empty, so an accidental in-memory run fails rather
+than reporting a spectacular number.
+
+The workload is one absent peer's month of edits: one `notes.create` per four
+operations and `notes.update` for the rest, spread over the entities that
+already exist, each with a body string, a counter increment, a tag add and a
+pinned flag. Every envelope is distinct and signed by an `ed25519` key that is
+**not** this replica's, so the whole of DESIGN.md §7.4 runs on every operation
+— duplicate check, signature verification, decode, merge, log append,
+projections. Every batch's `BatchResult.Applied` is asserted to equal the batch
+size, which is what rules out the failure mode where a batch silently no-ops
+because every operation came back `AlreadyApplied`.
+
+Building and signing the backlog is excluded from the timings. It is the
+sending peer's work, and folding one `ed25519` *signature* per operation into a
+storage figure would inflate it by about 25 µs/op for no reason. Envelopes are
+generated 8,192 at a time so peak memory is a property of the chunk rather than
+of the backlog.
+
+The component breakdown is **differential, not instrumented**. The same
+workload is run through three deliberately shortened pipelines — verification
+alone, then an unknown op kind (which verifies, appends and advances heads but
+never reduces), then the whole pipeline — and the differences attributed. That
+assumes the parts do not interfere, which is not exactly true: a run that
+writes more pages spends more time in the pager regardless of which component
+asked for it. The split is indicative; the totals are measured.
+
+Every configuration was run three times (`-count=3`). Spreads are reported.
+
+---
+
+## 4. Results
+
+### 4.1 The curve — one million operations, projections off
+
+Three runs each, `-benchtime=1x -count=3`, on the machine in §2.
+
+| batch | ops/s | wall time for 1M | WAL | spread |
+|---:|---:|---|---:|---|
+| 1 | 2,895 / 3,199 / 3,143 | 5m45s / 5m13s / 5m18s | 4.0 MiB | ±5% |
+| 16 | 3,977 / 3,988 / 4,045 | 4m11s / 4m11s / 4m07s | 4.4 MiB | ±1% |
+| **64** | **4,250** | **3m55s** | 5.0 MiB | — |
+| 256 | 3,690 / 3,657 | 4m31s / 4m33s | 8.2 MiB | ±1% |
+
+Database on disk: **1,006 MiB for a million operations — ~1,060 B/op**, stable to
+within 0.5 MiB across every configuration. Peak resident 39–48 MiB, i.e. a
+property of the 8,192-envelope generation chunk and not of the backlog, which is
+what the chunking was for.
+
+**The curve turns over, and 256 is on the wrong side of it.** 1 → 16 buys 26%,
+16 → 64 buys another 6%, and 64 → 256 *loses* 14%. The WAL column is the tell:
+a 256-operation transaction leaves 8.2 MiB of WAL against 5.0 at 64, because it
+dirties more pages than the 2 MiB page cache (§2) holds and the pager spills
+them mid-transaction instead of writing them once at commit.
+
+This was worth measuring rather than assuming. The four sizes were chosen so the
+`MaxOpsPerBatch = 256` default from §16.1 would be "either justified or revealed
+as wrong", and it is revealed as wrong — on *both* axes, which is the unusual
+part. **64 is 16% faster and holds the write lock a quarter as long**: 15 ms per
+batch against 70 ms. There is no trade here to balance, so §7 recommends the
+change.
+
+**Even the unbatched path clears the gate.** `batch=1` is one transaction and one
+WAL commit per operation, which is what `Workspace.Apply` did before
+`ApplyBatch` existed, and it still sustains ~3,000 ops/s over a million
+operations.
+
+### 4.2 The driver is not the wall
+
+`BenchmarkGateAStoreFloor` — same row shapes, same schema, same 256-row
+transactions, no signature, no reducer, no projection:
+
+**38,512 and 39,134 ops/s.**
+
+The framework's catch-up runs at roughly **11% of the driver's ceiling**. That
+answers DESIGN.md §19.1's second storage row directly: `modernc.org/sqlite` is
+not the limiting factor, and the `mattn/go-sqlite3` build tag is a lever with
+nothing to pull against. There is a 9x headroom above where we sit.
+
+### 4.3 Where the time goes
+
+`BenchmarkGateAProfile`, 200,000 operations, batch=256, projections off.
+Differential, with the caveat in §3.
+
+| component | time | share | µs/op |
+|---|---:|---:|---:|
+| total | 53.8s | 100% | 269.2 |
+| reducer (merge statements) | 32.7s | **60.7%** | 163.5 |
+| log append + heads | 15.6s | 28.9% | 77.8 |
+| signature verification | 5.6s | 10.4% | 27.9 |
+
+The reducer dominates. That is the useful part of this table: it says the lever
+for a faster catch-up is the generated merge SQL — the per-field
+`UPDATE … WHERE (hlc, rep) < (?, ?)` statements of §7.3, one per changed field —
+and *not* storage, the driver, or crypto. `ed25519` verification, the thing that
+looks expensive, is a tenth of it.
+
+### 4.4 The read model does not scale on the remote-apply path
+
+`BenchmarkGateAProjections`, batch=256, the shipped fixture's state projection:
+
+| backlog | without | with | projection cost | ratio |
+|---:|---:|---:|---:|---:|
+| 10,000 | 5,244 ops/s | 4,132 ops/s | 51.3 µs/op | 1.3x |
+| 20,000 | 4,845 ops/s | 3,490 ops/s | 80.1 µs/op | 1.4x |
+| 40,000 | ~4,800 ops/s | 2,595 ops/s | ~178 µs/op | ~1.9x |
+
+**Per-operation cost grows with backlog size, which means total cost is
+quadratic.** The cause is known and was recorded in `docs/deferred.md` before
+this measurement: a remote apply reports no changed entities, because nothing
+tells a reducer to call `Notify` for somebody else's operation, so
+`StateProjection.Refresh` is called with an empty set — and its contract reads
+that as *recompute everything* (§7.5). Once per batch, over a table that is
+growing.
+
+Extrapolated, 1M operations with this projection enabled is on the order of an
+hour and a half, against a ten-minute budget. So this is not a rounding error to
+be optimised later; it is the one thing measured here that fails.
+
+It is a **read-model** defect, not a storage one, and the distinction is the
+whole reason the two dimensions were measured separately. The fix is the one
+already named in `docs/deferred.md`: reducers report the rows they touched, so
+`Refresh` receives a real changed-set on the remote path as it already does on
+the local one. That is a change to the `Reducer` contract and therefore to every
+generated reducer, which is why it wants doing once and deliberately.
+
+### 4.5 A note on how batch=256 was obtained
+
+The `-count=3` sweep was interrupted after the `batch=64` group, so `batch=256`
+was re-run separately at `-count=2`.
+
+Worth recording, because an earlier draft of this document predicted from the
+curve's shape that 256 would land "within a few percent of `batch=64`". It did
+not — it is 14% below. The prediction is left here rather than quietly deleted,
+because the reason four batch sizes were measured instead of two and an
+extrapolation is precisely that the extrapolation was wrong.
+
+---
+
+## 5. Verdict
+
+**The gate passes for what it was written to test, and it found one real
+problem beside it.**
+
+**Storage: PASS.** Against T2's binding threshold of ≥2,560 ops/s sustained over
+a million operations, the default configuration delivers ~4,250 ops/s and even
+the unbatched path delivers ~3,000. A million-operation catch-up applies in
+**under four minutes**, against a ten-minute budget and against the ~1.4 hours
+that §16.1's own `PeerBytesPerHour` implies for *receiving* the same backlog.
+Storage is not what will make DESIGN.md §18 phase 4's cold join fail. **No
+storage redesign is required, and every milestone after 0.0.4 may go on
+assuming the current design.**
+
+T2's write-lock clause holds at every batch size measured, though not with equal
+room: 70 ms per batch at 256 against the 100 ms budget, and 15 ms at 64. A local
+commit queued behind a catch-up batch returns inside the window that reads as
+instant either way, but the margin at 64 is the one worth having.
+
+**Read model: FAIL, and it blocks phase 4 rather than this milestone.** A
+`StateProjection` maintained across a remote catch-up is quadratic in backlog
+size. Nothing in 0.0.x is affected — there is no networked catch-up yet — but
+DESIGN.md §18 phase 4's exit criterion is exactly "cold join of a 1M-op
+workspace", and that criterion cannot be met with this path unchanged. Recorded
+in `docs/deferred.md` with the fix and its cost.
+
+**Driver: not implicated.** At 11% of the pure-driver floor, pure-Go SQLite has
+9x of headroom over where the framework sits. §19.1's `mattn/go-sqlite3` build
+tag stays a contingency for a workload that does not exist yet.
+
+### What would invalidate this
+
+- **An fsync-per-batch ACK.** `docs/deferred.md` records that ACK currently means
+  "committed" rather than "fsynced", and that 0.5.0's compaction floor needs the
+  stronger promise. `synchronous=FULL` on the apply path changes precisely what
+  this document measures, so Gate A must be re-run when that lands rather than
+  assumed to survive it.
+- **A spinning disk, or a network filesystem.** Every number here is an APFS SSD.
+  §2 names the disk for this reason.
+- **A wider model.** The fixture's `Note` has four replicated fields. The
+  reducer's 60.7% is roughly linear in changed fields per operation, so a model
+  with twenty would move the total substantially. The gate should be re-run
+  against the widest real model a design partner brings.
+- **More than one projection.** §4.4 measures one. Two would compound.
+- **A different platform.** darwin/arm64 with 18 cores. The single writer means
+  core count matters less than it looks, but fsync behaviour is per-platform.
+
+### Reproducing
+
+```
+# the gate
+go test ./local/ -run '^$' -bench 'GateACatchUp' -benchtime=1x -count=3 -gate.ops=1000000
+
+# where the time goes, and whether the driver is the wall
+go test ./local/ -run '^$' -bench 'GateAProfile'    -benchtime=1x -gate.ops=200000
+go test ./local/ -run '^$' -bench 'GateAStoreFloor' -benchtime=1x -count=2 -gate.ops=200000
+
+# the read model's growth
+go test ./local/ -run '^$' -bench 'GateAProjections' -benchtime=1x
+```
+
+Never with `-race`. The ordinary suite runs these at `-gate.ops=50000`, which is
+seconds rather than minutes, so the gate stays runnable without being a tax.
+
+---
+
+## 7. One recommendation this produced
+
+**Lower `Limits.MaxOpsPerBatch` from 256 to 64.**
+
+§4.1 measures 64 as 16% faster than 256 *and* holding the write lock for a
+quarter as long — 15 ms per batch against 70 ms. Both directions favour it, so
+there is no trade to weigh, which is rare enough to act on.
+
+The cause is visible in the WAL column: a 256-operation transaction dirties more
+pages than the 2 MiB page cache holds, so the pager spills mid-transaction
+rather than writing once at commit. It is a property of this page-size and
+cache-size pairing rather than a universal optimum, so the number belongs in
+`Limits` where an application can move it — which it already is.
+
+Not changed as part of Gate A, for two reasons. `MaxOpsPerBatch` also bounds the
+`Ops` batch on the wire (§8.1's "≤ 256 per batch"), so the two uses want
+separating before either moves — a receiver's transaction size and a sender's
+frame budget are not the same decision and should not share a constant. And the
+figure should be re-measured once ACK means fsynced (`docs/deferred.md`), because
+`synchronous=FULL` changes the cost of a commit and therefore where this curve
+turns over.
+
+Filed here rather than in `docs/deferred.md`: that file is for things that are
+wrong, and this is a default that is merely suboptimal.

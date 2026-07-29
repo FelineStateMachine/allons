@@ -417,3 +417,86 @@ func TestEmitRejectsAMalformedKind(t *testing.T) {
 		t.Errorf("error should name the problem, got: %v", err)
 	}
 }
+
+// Filling a gap releases everything already held above it.
+//
+// Applying 1, 2, 4, 3 must leave the contiguous head at 4, not 3. Advancing by
+// one is not wrong for convergence — we would re-request an operation we
+// already hold, and a duplicate costs one primary-key lookup — but it makes
+// the "behind" count in DESIGN.md §8.3 and §14.1 permanently pessimistic, and
+// a progress indicator that never reaches the end is worse than none.
+func TestFillingAGapReleasesEverythingAboveIt(t *testing.T) {
+	ctx := context.Background()
+	_, ws := emitTestApp(t)
+	author := newSyntheticReplica(t)
+
+	head := func() (contiguous, max int64) {
+		t.Helper()
+		if err := ws.Read().QueryRowContext(ctx,
+			`SELECT contiguous_seq, max_seq FROM peer_heads WHERE replica_id = ?`,
+			ReplicaID(author.pub)).Scan(&contiguous, &max); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+
+	deliver := func(seq uint64) {
+		t.Helper()
+		if _, err := ws.Apply(ctx, author.sign(t, ws, seq, int64(seq))); err != nil {
+			t.Fatalf("apply seq %d: %v", seq, err)
+		}
+	}
+
+	deliver(1)
+	deliver(2)
+	if c, m := head(); c != 2 || m != 2 {
+		t.Fatalf("after 1,2: contiguous=%d max=%d, want 2/2", c, m)
+	}
+
+	// A gap: 4 arrives before 3. The frontier moves, the contiguous head
+	// cannot.
+	deliver(4)
+	if c, m := head(); c != 2 || m != 4 {
+		t.Fatalf("after 4: contiguous=%d max=%d, want 2/4 — max tracks the frontier", c, m)
+	}
+
+	// 3 fills the gap, and 4 was already in hand.
+	deliver(3)
+	if c, m := head(); c != 4 || m != 4 {
+		t.Errorf("after 3: contiguous=%d max=%d, want 4/4 — filling the gap must release 4", c, m)
+	}
+}
+
+// The same, for a run longer than one: 5,6,7 held behind a gap at 4.
+func TestFillingAGapReleasesALongRun(t *testing.T) {
+	ctx := context.Background()
+	_, ws := emitTestApp(t)
+	author := newSyntheticReplica(t)
+
+	for _, seq := range []uint64{1, 2, 3, 5, 6, 7} {
+		if _, err := ws.Apply(ctx, author.sign(t, ws, seq, int64(seq))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var c, m int64
+	if err := ws.Read().QueryRowContext(ctx,
+		`SELECT contiguous_seq, max_seq FROM peer_heads WHERE replica_id = ?`,
+		ReplicaID(author.pub)).Scan(&c, &m); err != nil {
+		t.Fatal(err)
+	}
+	if c != 3 || m != 7 {
+		t.Fatalf("before the fill: contiguous=%d max=%d, want 3/7", c, m)
+	}
+
+	if _, err := ws.Apply(ctx, author.sign(t, ws, 4, 4)); err != nil {
+		t.Fatal(err)
+	}
+	if err := ws.Read().QueryRowContext(ctx,
+		`SELECT contiguous_seq, max_seq FROM peer_heads WHERE replica_id = ?`,
+		ReplicaID(author.pub)).Scan(&c, &m); err != nil {
+		t.Fatal(err)
+	}
+	if c != 7 {
+		t.Errorf("contiguous=%d, want 7 — one operation released a run of four", c)
+	}
+}

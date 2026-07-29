@@ -201,14 +201,42 @@ func (tx *Tx) insertOp(env oplog.Envelope, applied bool) error {
 // what lets the UI say "3 of 200 operations behind" rather than just "behind"
 // (DESIGN.md §8.3).
 func (tx *Tx) advanceHead(replica ReplicaID, seq uint64) error {
-	_, err := tx.sqlTx.ExecContext(tx.ctx,
+	if _, err := tx.sqlTx.ExecContext(tx.ctx,
 		`INSERT INTO peer_heads (workspace_id, replica_id, contiguous_seq, max_seq)
-		 VALUES (?, ?, ?, ?)
+		 VALUES (?, ?, 0, ?)
 		 ON CONFLICT (workspace_id, replica_id) DO UPDATE SET
-		   contiguous_seq = CASE WHEN excluded.contiguous_seq = peer_heads.contiguous_seq + 1
-		                         THEN excluded.contiguous_seq ELSE peer_heads.contiguous_seq END,
 		   max_seq = MAX(peer_heads.max_seq, excluded.max_seq)`,
-		tx.ws.id, replica, int64(seq), int64(seq))
+		tx.ws.id, replica, int64(seq)); err != nil {
+		return fmt.Errorf("local: advance head for %s: %w", replica.Short(), err)
+	}
+
+	// The arriving operation may have filled a gap, in which case everything
+	// already held above it becomes contiguous too. Advancing by one would
+	// leave 1,2,4,3 sitting at 3 with 4 in hand — harmless for convergence,
+	// because we would merely re-request an operation we already have and
+	// duplicates are free, but it makes "3 of 200 behind" a lie in the
+	// direction that erodes trust (DESIGN.md §8.3, §14.1).
+	//
+	// The walk runs from the current head rather than from zero, so it costs
+	// one row lookup per operation the gap released and nothing at all in the
+	// ordinary in-order case.
+	_, err := tx.sqlTx.ExecContext(tx.ctx,
+		`UPDATE peer_heads SET contiguous_seq = (
+		   WITH RECURSIVE walk(s) AS (
+		     SELECT contiguous_seq FROM peer_heads p
+		      WHERE p.workspace_id = peer_heads.workspace_id
+		        AND p.replica_id = peer_heads.replica_id
+		     UNION ALL
+		     SELECT walk.s + 1 FROM walk
+		      WHERE EXISTS (SELECT 1 FROM ops o
+		                     WHERE o.workspace_id = peer_heads.workspace_id
+		                       AND o.replica_id = peer_heads.replica_id
+		                       AND o.seq = walk.s + 1)
+		   )
+		   SELECT MAX(s) FROM walk
+		 )
+		 WHERE workspace_id = ? AND replica_id = ?`,
+		tx.ws.id, replica)
 	if err != nil {
 		return fmt.Errorf("local: advance head for %s: %w", replica.Short(), err)
 	}
