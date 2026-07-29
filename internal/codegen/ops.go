@@ -39,11 +39,9 @@ import (
 // the same reason genField precomputes its own: a template that has to derive
 // anything becomes a template nobody can read.
 type opField struct {
-	Name   string // Go field name, e.g. "Title"
-	Column string
-	Kind   local.Kind
-	GoType string
-	Elem   string // element type for a set
+	Name string // Go field name, e.g. "Title"
+	Kind local.Kind
+	Elem string // element type for a set
 
 	// SideConst names the generated constant holding this field's own table,
 	// for the kinds that have one. Naming it through the constant rather than a
@@ -62,6 +60,11 @@ type opField struct {
 	// touching one are different operations, and a payload that could not tell
 	// them apart would make the first unrepresentable.
 	PayloadType string
+
+	// Wire is the wire type this field's tag must carry. The decoder checks it
+	// before it reads a single byte of the value, so a tag naming the right
+	// field with the wrong shape is a malformed payload rather than a misparse.
+	Wire string
 
 	// Encode is the append call the encoder emits, minus the `b = ` prefix.
 	Encode string
@@ -94,9 +97,6 @@ func (f opField) IsSet() bool { return f.Kind == local.KindORSet }
 // IsCounter reports whether the field is a PN-counter.
 func (f opField) IsCounter() bool { return f.Kind == local.KindCounter }
 
-// IsBlob reports whether the field references an attachment.
-func (f opField) IsBlob() bool { return f.Kind == local.KindBlob }
-
 // buildOps fills in the operation layer of a model's template context.
 func buildOps(g *genModel, m local.Model) {
 	g.KindCreate = m.Package + ".create"
@@ -122,11 +122,10 @@ func buildOps(g *genModel, m local.Model) {
 
 		op := opField{
 			Name:       f.Name,
-			Column:     f.Column,
 			Kind:       f.Kind,
-			GoType:     f.GoType,
 			Elem:       f.Elem,
 			Num:        num,
+			Wire:       wireOf(f),
 			Deprecated: f.Deprecated,
 		}
 		num++
@@ -155,7 +154,7 @@ func buildOps(g *genModel, m local.Model) {
 			op.PayloadType = "*" + f.GoType
 			op.Encode, op.Decode = scalarCodec(f)
 			op.StmtConst = "merge" + f.Name + "Stmt"
-			op.Stmt = crdt.RegisterUpdate(m.Table, f.Column)
+			op.Stmt = registerUpdate(m.Table, f.Column, metaPrefix(f))
 			value := "*p." + f.Name
 			if f.Kind == local.KindBlob {
 				// Only the content hash is replicated; size and MIME live in
@@ -186,9 +185,7 @@ func buildOps(g *genModel, m local.Model) {
 func tombstoneOp(m local.Model, f local.Field) opField {
 	return opField{
 		Name:        f.Name,
-		Column:      f.Column,
 		Kind:        f.Kind,
-		GoType:      f.GoType,
 		PayloadType: "bool",
 		StmtConst:   "merge" + f.Name + "Stmt",
 		Stmt:        crdt.TombstoneUpdate(m.Table, f.Column),
@@ -197,6 +194,33 @@ func tombstoneOp(m local.Model, f local.Field) opField {
 		// concurrent restore on an exact HLC tie.
 		Bind: "p.Deleted, hlc, rep, ws, p.ID, hlc, p.Deleted, rep",
 	}
+}
+
+// registerUpdate is [crdt.RegisterUpdate] for the one case where a register's
+// value column and its metadata stem are not the same name.
+//
+// DESIGN.md §6.2 stores an attachment reference as `cover_hash` with
+// `cover_hlc` and `cover_rep` beside it — the stem follows the Go field, so that
+// a blob's metadata reads `cover_hlc` rather than `cover_hash_hlc`. The builder
+// in local/crdt takes one column name and derives both, which is right for every
+// other register and off by a suffix for this one.
+//
+// Rather than write the statement out again here — where it would be free to
+// drift from the comparison local/crdt owns and tests — the shape is taken from
+// the builder and only the assigned column is substituted. The check is exact:
+// if the builder's SET clause ever stops looking like this, generation fails
+// loudly instead of emitting a merge against a column that does not exist.
+func registerUpdate(table, column, meta string) string {
+	stmt := crdt.RegisterUpdate(table, meta)
+	if column == meta {
+		return stmt
+	}
+	want := " SET " + meta + " = ?,"
+	if !strings.Contains(stmt, want) {
+		panic("codegen: crdt.RegisterUpdate no longer assigns " + meta +
+			" first, so the blob column substitution is unsafe")
+	}
+	return strings.Replace(stmt, want, " SET "+column+" = ?,", 1)
 }
 
 // createdUpdate is the `created` clock's merge. It has no builder in local/crdt
@@ -350,17 +374,14 @@ func scalarCodec(f local.Field) (encode string, decode []string) {
 	}
 }
 
-// Wire is the wire type this field's tag must carry. The decoder checks it
-// before it reads a single byte of the value, so a tag naming the right field
-// with the wrong shape is a malformed payload rather than a misparse.
-func (f opField) Wire() string {
+// wireOf is the wire type one field's tag carries: length-delimited for
+// anything with a body, a varint for anything that fits in one.
+func wireOf(f local.Field) string {
 	switch f.Kind {
-	case local.KindORSet:
+	case local.KindORSet, local.KindBlob:
 		return "wireBytes"
 	case local.KindCounter:
 		return "wireVarint"
-	case local.KindBlob:
-		return "wireBytes"
 	}
 	switch f.GoType {
 	case "string", "float32", "float64", "local.ID", "[]byte":

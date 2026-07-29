@@ -13,7 +13,11 @@ import (
 
 	"github.com/FelineStateMachine/allons/local"
 
+	"github.com/FelineStateMachine/allons/internal/codegen/testdata/build/notes/gen/bags"
 	"github.com/FelineStateMachine/allons/internal/codegen/testdata/build/notes/gen/notes"
+	"github.com/FelineStateMachine/allons/internal/codegen/testdata/build/notes/gen/pings"
+	"github.com/FelineStateMachine/allons/internal/codegen/testdata/build/notes/gen/tallies"
+	"github.com/FelineStateMachine/allons/internal/codegen/testdata/build/notes/gen/widgets"
 )
 
 // The migrations are embedded from a copy under gen/ rather than referenced in
@@ -28,7 +32,7 @@ const (
 	// appSchemaVersion is the semantic version of this application's
 	// operations, and what HELLO negotiates. Adding a field bumps it; adding a
 	// projection or a local index does not (DESIGN.md §6.3).
-	appSchemaVersion = 2
+	appSchemaVersion = 3
 
 	// appSchemaMinReadable is the oldest version whose operations this build can
 	// still reduce. Migrations are additive-only and unknown operations
@@ -50,7 +54,7 @@ const (
 //
 // It is a literal, not something computed at startup, so that a change to it
 // shows up in review rather than in a field report (DESIGN.md §5.3).
-var schemaHash = [32]byte{0x98, 0x85, 0xb2, 0xad, 0xaa, 0x78, 0x55, 0xb9, 0xd6, 0x48, 0x2a, 0x6f, 0xd2, 0xb6, 0x05, 0x76, 0xce, 0x87, 0x9d, 0xc3, 0xf5, 0x78, 0x61, 0x31, 0xba, 0x80, 0x1b, 0xa8, 0x18, 0x82, 0xc6, 0x92}
+var schemaHash = [32]byte{0x84, 0x3b, 0xaa, 0x50, 0x75, 0x65, 0x04, 0xcb, 0x5e, 0x2f, 0xf3, 0xe1, 0x06, 0x05, 0x70, 0x8e, 0x70, 0x12, 0xaa, 0xcc, 0x10, 0xfc, 0x1c, 0x6f, 0x9d, 0x89, 0x8e, 0x4f, 0xe4, 0xd5, 0xaa, 0x1c}
 
 // Schema returns the descriptor this application was generated from.
 func Schema() local.Schema {
@@ -79,13 +83,27 @@ func Schema() local.Schema {
 // kind, because a kind has exactly one owner.
 func reducers() local.Reducers {
 	var rs []local.Reducer
+	rs = append(rs, bags.Reducers(appSchemaVersion, appSchemaMinReadable)...)
 	rs = append(rs, notes.Reducers(appSchemaVersion, appSchemaMinReadable)...)
+	rs = append(rs, pings.Reducers(appSchemaVersion, appSchemaMinReadable)...)
+	rs = append(rs, tallies.Reducers(appSchemaVersion, appSchemaMinReadable)...)
+	rs = append(rs, widgets.Reducers(appSchemaVersion, appSchemaMinReadable)...)
 	return local.MustReducers(rs...)
 }
 
 // models returns the descriptor of every replicated entity, in name order.
 func models() []local.Model {
 	return []local.Model{
+		{
+			Name:    "Bag",
+			Package: "bags",
+			Table:   "bags",
+			Topic:   "local:bags-changed",
+			Fields: []local.Field{
+				{Name: "ID", Column: "id", Kind: local.Kind("id"), GoType: "local.ID", SQLType: "BLOB"},
+				{Name: "Items", Column: "items", Kind: local.Kind("orset"), GoType: "[]string", SQLType: "TEXT", Elem: "string"},
+			},
+		},
 		{
 			Name:    "Note",
 			Package: "notes",
@@ -109,6 +127,53 @@ func models() []local.Model {
 				{Name: "notes_pinned_updated_hlc", Table: "notes", Columns: []string{"pinned DESC", "updated_hlc DESC"}, Where: "deleted = 0"},
 			},
 		},
+		{
+			Name:    "Ping",
+			Package: "pings",
+			Table:   "pings",
+			Topic:   "local:pings-changed",
+			Fields: []local.Field{
+				{Name: "ID", Column: "id", Kind: local.Kind("id"), GoType: "local.ID", SQLType: "BLOB"},
+			},
+		},
+		{
+			Name:    "Tally",
+			Package: "tallies",
+			Table:   "tallies",
+			Topic:   "local:tallies-changed",
+			Fields: []local.Field{
+				{Name: "ID", Column: "id", Kind: local.Kind("id"), GoType: "local.ID", SQLType: "BLOB"},
+				{Name: "Hits", Column: "hits", Kind: local.Kind("counter"), GoType: "int64", SQLType: "INTEGER"},
+			},
+		},
+		{
+			Name:    "Widget",
+			Package: "widgets",
+			Table:   "widgets",
+			Topic:   "local:widgets-changed",
+			Fields: []local.Field{
+				{Name: "ID", Column: "id", Kind: local.Kind("id"), GoType: "local.ID", SQLType: "BLOB"},
+				{Name: "Str", Column: "str", Kind: local.Kind("lww"), GoType: "string", SQLType: "TEXT"},
+				{Name: "Flag", Column: "flag", Kind: local.Kind("lww"), GoType: "bool", SQLType: "INTEGER"},
+				{Name: "N", Column: "n", Kind: local.Kind("lww"), GoType: "int", SQLType: "INTEGER"},
+				{Name: "N8", Column: "n8", Kind: local.Kind("lww"), GoType: "int8", SQLType: "INTEGER"},
+				{Name: "N16", Column: "n16", Kind: local.Kind("lww"), GoType: "int16", SQLType: "INTEGER"},
+				{Name: "N32", Column: "n32", Kind: local.Kind("lww"), GoType: "int32", SQLType: "INTEGER"},
+				{Name: "N64", Column: "n64", Kind: local.Kind("lww"), GoType: "int64", SQLType: "INTEGER"},
+				{Name: "U8", Column: "u8", Kind: local.Kind("lww"), GoType: "uint8", SQLType: "INTEGER"},
+				{Name: "U16", Column: "u16", Kind: local.Kind("lww"), GoType: "uint16", SQLType: "INTEGER"},
+				{Name: "U32", Column: "u32", Kind: local.Kind("lww"), GoType: "uint32", SQLType: "INTEGER"},
+				{Name: "F32", Column: "f32", Kind: local.Kind("lww"), GoType: "float32", SQLType: "REAL"},
+				{Name: "F64", Column: "f64", Kind: local.Kind("lww"), GoType: "float64", SQLType: "REAL"},
+				{Name: "Ref", Column: "ref", Kind: local.Kind("lww"), GoType: "local.ID", SQLType: "BLOB"},
+				{Name: "Seen", Column: "seen", Kind: local.Kind("lww"), GoType: "local.HLC", SQLType: "INTEGER"},
+				{Name: "Raw", Column: "raw", Kind: local.Kind("lww"), GoType: "[]byte", SQLType: "BLOB"},
+				{Name: "Attn", Column: "attn_hash", Kind: local.Kind("blob"), GoType: "local.Blob", SQLType: "BLOB"},
+				{Name: "Gone", Column: "gone", Kind: local.Kind("tombstone"), GoType: "bool", SQLType: "INTEGER"},
+				{Name: "Born", Column: "created_hlc", Kind: local.Kind("created"), GoType: "local.HLC", SQLType: "INTEGER"},
+				{Name: "Touched", Column: "updated_hlc", Kind: local.Kind("updated"), GoType: "local.HLC", SQLType: "INTEGER"},
+			},
+		},
 	}
 }
 
@@ -117,6 +182,7 @@ func models() []local.Model {
 var sealed = []local.Migration{
 	{Number: 1, Name: "init", SHA256: "d036de596bba7a34451c0bbd0bb86094410a038fa0c2361a2cefce11ad5f9abd"},
 	{Number: 2, Name: "add_rank_cover_legacy", SHA256: "875bb9e26348fdd38e1bb2b986b463c13928a7b504fe36ca0a129b90e742a255"},
+	{Number: 3, Name: "add_shape_fixtures", SHA256: "e7111811296dc619a2b478168b213b4fdd4d9fe4ffea3088360b8ba654223b71"},
 }
 
 // migrations reads the embedded forward DDL. store applies it in number order

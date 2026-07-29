@@ -2,6 +2,7 @@
   "version": 1,
   "migrations": [
     {"number":1,"name":"init","sha256":"d036de596bba7a34451c0bbd0bb86094410a038fa0c2361a2cefce11ad5f9abd","app_schema_version":1,"released":false},
-    {"number":2,"name":"add_rank_cover_legacy","sha256":"875bb9e26348fdd38e1bb2b986b463c13928a7b504fe36ca0a129b90e742a255","app_schema_version":2,"released":false}
+    {"number":2,"name":"add_rank_cover_legacy","sha256":"875bb9e26348fdd38e1bb2b986b463c13928a7b504fe36ca0a129b90e742a255","app_schema_version":2,"released":false},
+    {"number":3,"name":"add_shape_fixtures","sha256":"e7111811296dc619a2b478168b213b4fdd4d9fe4ffea3088360b8ba654223b71","app_schema_version":3,"released":false}
   ]
 }

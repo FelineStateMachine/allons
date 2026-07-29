@@ -71,7 +71,7 @@ const (
 	// mergeCoverStmt merges Note.Cover (`blob`). The WHERE clause is
 	// the (hlc, replica) comparison of DESIGN.md §7.3; being a strict `<` is what
 	// makes a redelivered operation touch no rows.
-	mergeCoverStmt = "UPDATE notes SET cover_hash = ?, cover_hash_hlc = ?, cover_hash_rep = ? WHERE workspace_id = ? AND id = ? AND (cover_hash_hlc, COALESCE(cover_hash_rep, X'')) < (?, ?)"
+	mergeCoverStmt = "UPDATE notes SET cover_hash = ?, cover_hlc = ?, cover_rep = ? WHERE workspace_id = ? AND id = ? AND (cover_hlc, COALESCE(cover_rep, X'')) < (?, ?)"
 
 	// mergeLegacyStmt merges Note.Legacy (`lww`). The WHERE clause is
 	// the (hlc, replica) comparison of DESIGN.md §7.3; being a strict `<` is what

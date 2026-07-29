@@ -2,11 +2,13 @@ package codegen
 
 import (
 	"encoding/json"
+	"fmt"
 	"go/format"
 	"go/parser"
 	"go/token"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -755,5 +757,98 @@ func TestTheSchemaHashTracksTheSchema(t *testing.T) {
 	}
 	if !strings.Contains(string(registry), "draft = true") {
 		t.Error("a build with an unsealed draft must say so, or it could claim a sealed peer's hash")
+	}
+}
+
+// A generated file that parses is not the same as one that compiles, and the
+// gap between them is where a real bug lived: scan<Type> took a parameter
+// named s, which for any model whose name begins with S is also the receiver
+// letter. Session, Setting, Story, Subscription — every one of them produced a
+// gen/ that gofmt accepted and the compiler rejected.
+//
+// The fix was one identifier. This test is here because the class of mistake
+// is not: a template that derives an identifier from the model name can
+// collide with anything else in scope, and only a real build finds it.
+func TestGeneratedCodeCompilesForAwkwardModelNames(t *testing.T) {
+	t.Parallel()
+
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, name := range []string{
+		"Session", // receiver s collides with the scan parameter
+		"Row",     // near the rowScanner vocabulary
+		"Update",  // near the update verbs
+		"Field",   // near the query field types
+		"Note",    // the ordinary case, as a control
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			root := project(t, fmt.Sprintf(`package schema
+
+import "github.com/FelineStateMachine/allons/local"
+
+type %s struct {
+	ID      local.ID `+"`"+`local:"id"`+"`"+`
+	Title   string   `+"`"+`local:"lww"`+"`"+`
+	Tags    []string `+"`"+`local:"orset"`+"`"+`
+	Hits    int64    `+"`"+`local:"counter"`+"`"+`
+	Deleted bool     `+"`"+`local:"tombstone"`+"`"+`
+}
+`, name))
+
+			gomod := fmt.Sprintf("module awkward\n\ngo 1.25\n\nrequire github.com/FelineStateMachine/allons v0.0.2\n\nreplace github.com/FelineStateMachine/allons => %s\n", repoRoot)
+			if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte(gomod), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			mustGenerate(t, root)
+
+			cmd := exec.Command("go", "build", "./...")
+			cmd.Dir = root
+			cmd.Env = append(os.Environ(), "GOFLAGS=-mod=mod")
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("generated code for model %s does not compile:\n%s", name, out)
+			}
+		})
+	}
+}
+
+// A model that shares a name with something the generated package declares is
+// refused at generate time, because the alternative is a package with two
+// declarations of one name — output that gofmt accepts and the compiler
+// rejects, reported against a file the author did not write.
+func TestReservedModelNamesAreRefused(t *testing.T) {
+	t.Parallel()
+
+	for name, why := range reservedModelNames {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root := project(t, fmt.Sprintf(`package schema
+
+import "github.com/FelineStateMachine/allons/local"
+
+type %s struct {
+	ID    local.ID `+"`"+`local:"id"`+"`"+`
+	Title string   `+"`"+`local:"lww"`+"`"+`
+}
+`, name))
+
+			_, err := Generate(Options{Root: root})
+			if err == nil {
+				t.Fatalf("model %s was accepted; it collides with %s", name, why)
+			}
+			msg := err.Error()
+			for _, want := range []string{name, "Rename", "+allons:model"} {
+				if !strings.Contains(msg, want) {
+					t.Errorf("error should mention %q so the fix is in the message:\n%s", want, msg)
+				}
+			}
+			if !strings.Contains(msg, "schema/note.go:") {
+				t.Errorf("error should name the file and line:\n%s", msg)
+			}
+		})
 	}
 }

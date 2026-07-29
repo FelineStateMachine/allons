@@ -103,13 +103,17 @@ type rowScanner interface {
 // scan{{.Type}} reads one row of the projection above. Anything in extra is
 // scanned after it, which is how Page collects a row's ordering key in the same
 // read rather than going back for it.
-func scan{{.Type}}(s rowScanner, extra ...any) ({{.Type}}, error) {
+// The parameter is named row rather than s because the receiver letter for a
+// model whose name begins with S is also s, and the two would collide — which
+// is a generated file that does not compile for Session, Setting, Story, and
+// every other perfectly ordinary name in that family.
+func scan{{.Type}}(row rowScanner, extra ...any) ({{.Type}}, error) {
 	var {{.Recv}} {{.Type}}
 {{range .ReadFields}}{{with .ScanDecl}}	{{.}}
 {{end}}{{end}}	dest := []any{
 {{range .ReadFields}}		{{.ScanDest}},
 {{end}}	}
-	if err := s.Scan(append(dest, extra...)...); err != nil {
+	if err := row.Scan(append(dest, extra...)...); err != nil {
 		return {{.Type}}{}, err
 	}
 {{range .ReadFields}}{{with .ScanPost}}	{{.}}

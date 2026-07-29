@@ -110,7 +110,11 @@ type rowScanner interface {
 // scanNote reads one row of the projection above. Anything in extra is
 // scanned after it, which is how Page collects a row's ordering key in the same
 // read rather than going back for it.
-func scanNote(s rowScanner, extra ...any) (Note, error) {
+// The parameter is named row rather than s because the receiver letter for a
+// model whose name begins with S is also s, and the two would collide — which
+// is a generated file that does not compile for Session, Setting, Story, and
+// every other perfectly ordinary name in that family.
+func scanNote(row rowScanner, extra ...any) (Note, error) {
 	var n Note
 	dest := []any{
 		&n.id,
@@ -122,7 +126,7 @@ func scanNote(s rowScanner, extra ...any) (Note, error) {
 		&n.createdAt,
 		&n.updatedAt,
 	}
-	if err := s.Scan(append(dest, extra...)...); err != nil {
+	if err := row.Scan(append(dest, extra...)...); err != nil {
 		return Note{}, err
 	}
 	return n, nil

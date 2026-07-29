@@ -237,6 +237,7 @@ func authorOperations(t testing.TB, a, b *local.Workspace) []oplog.Envelope {
 			notes.SetTitle(fmt.Sprintf("a-edit-%d", i)),
 			notes.SetBody("from a"),
 			notes.SetRank(float64(i)/4),
+			notes.SetCover(local.Blob{Hash: [32]byte{byte(i), 0xa1}}),
 			notes.AddTags("from-a"),
 			notes.IncViews(2),
 		); err != nil {
@@ -244,6 +245,7 @@ func authorOperations(t testing.TB, a, b *local.Workspace) []oplog.Envelope {
 		}
 		if _, err := notes.Of(b).Update(ctx, id,
 			notes.SetTitle(fmt.Sprintf("b-edit-%d", i)),
+			notes.SetCover(local.Blob{Hash: [32]byte{byte(i), 0xb2}}),
 			notes.SetPinned(i%2 == 0),
 			notes.RemoveTags("shared"),
 			notes.AddTags("from-b"),
@@ -519,7 +521,10 @@ func TestEveryMutationIsAnOperationAndNothingElseWrites(t *testing.T) {
 	pair := newReplicas(t, 2)
 	ws, fresh := pair[0], pair[1]
 
-	note, err := notes.Of(ws).Create(ctx, notes.SetTitle("one"), notes.AddTags("x"))
+	cover := local.Blob{Hash: [32]byte{0x0f, 0xf0}}
+	note, err := notes.Of(ws).Create(ctx,
+		notes.SetTitle("one"), notes.AddTags("x"),
+		notes.SetRank(1.25), notes.SetCover(cover), notes.IncViews(4))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -561,6 +566,18 @@ func TestEveryMutationIsAnOperationAndNothingElseWrites(t *testing.T) {
 	if rebuilt.Title() != "two" || !rebuilt.Deleted() || len(rebuilt.Tags()) != 1 {
 		t.Errorf("the log does not describe the state: %q deleted=%v tags=%v",
 			rebuilt.Title(), rebuilt.Deleted(), rebuilt.Tags())
+	}
+	// The two kinds with no analogue in the example application: a REAL
+	// register and an attachment reference, whose value column is named
+	// differently from its metadata stem (DESIGN.md §6.2).
+	if rebuilt.Rank() != 1.25 {
+		t.Errorf("Rank = %v after the replay, want 1.25", rebuilt.Rank())
+	}
+	if rebuilt.Cover().Hash != cover.Hash {
+		t.Errorf("Cover = %s after the replay, want %s", rebuilt.Cover(), cover)
+	}
+	if rebuilt.Views() != 4 {
+		t.Errorf("Views = %d after the replay, want 4", rebuilt.Views())
 	}
 }
 

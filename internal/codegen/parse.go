@@ -157,6 +157,15 @@ func (p *schemaParser) model(path string, ts *ast.TypeSpec, st *ast.StructType, 
 	file := rel(path)
 	name := ts.Name.Name
 
+	if reason, taken := reservedModelNames[name]; taken {
+		pos := p.fset.Position(ts.Pos())
+		return nil, at(file, pos.Line,
+			fmt.Sprintf("a model cannot be called %s — the generated package already declares that name for %s",
+				name, reason),
+			"Rename the struct. The table and topic can keep the old spelling with\n"+
+				"+allons:model table=... topic=..., so nothing about the data changes.")
+	}
+
 	var fields []local.Field
 	tagged := false
 	for _, af := range st.Fields.List {
@@ -777,4 +786,25 @@ func rel(path string) string {
 		return base + "/" + file
 	}
 	return file
+}
+
+// reservedModelNames are the identifiers the generated package declares for
+// itself. A model sharing one produces a package with two declarations of the
+// same name, which gofmt accepts and the compiler does not — so it is caught
+// here, with the fix in the message, rather than in whatever the author was
+// doing next (DESIGN.md §14.6).
+//
+// This is a short list on purpose. Everything on it is part of the documented
+// authoring surface in DESIGN.md §5.1; adding a name here is a breaking change
+// for anyone already using it as a model, so the bar is that the collision is
+// unavoidable rather than merely awkward.
+var reservedModelNames = map[string]string{
+	"Option":    "a mutation option",
+	"Query":     "the single-model query builder",
+	"Predicate": "a query predicate",
+	"Order":     "a query ordering term",
+	"Cursor":    "a keyset pagination position",
+	"Repo":      "the repository opened with Of",
+	"TxRepo":    "the repository joined with In",
+	"Payload":   "the operation payload",
 }

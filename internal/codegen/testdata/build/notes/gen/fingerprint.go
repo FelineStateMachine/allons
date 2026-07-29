@@ -29,6 +29,18 @@ import "github.com/FelineStateMachine/allons/local"
 // fingerprintTables names the tables the write-model hash covers.
 func fingerprintTables() []local.FingerprintTable {
 	return []local.FingerprintTable{
+		// Bag: the model's own state and its per-field merge metadata.
+		{
+			Table:   "bags",
+			Columns: []string{"id"},
+			Key:     []string{"id"},
+		},
+		// Bag: the observed-remove set Bag.Items.
+		{
+			Table:   "bags_items",
+			Columns: []string{"id", "element", "tag", "removed", "hlc"},
+			Key:     []string{"id", "element", "tag"},
+		},
 		// Note: the model's own state and its per-field merge metadata.
 		{
 			Table:   "notes",
@@ -46,6 +58,30 @@ func fingerprintTables() []local.FingerprintTable {
 			Table:   "notes_views",
 			Columns: []string{"id", "replica_id", "pos", "neg"},
 			Key:     []string{"id", "replica_id"},
+		},
+		// Ping: the model's own state and its per-field merge metadata.
+		{
+			Table:   "pings",
+			Columns: []string{"id"},
+			Key:     []string{"id"},
+		},
+		// Tally: the model's own state and its per-field merge metadata.
+		{
+			Table:   "tallies",
+			Columns: []string{"id"},
+			Key:     []string{"id"},
+		},
+		// Tally: the per-replica accumulation of Tally.Hits.
+		{
+			Table:   "tallies_hits",
+			Columns: []string{"id", "replica_id", "pos", "neg"},
+			Key:     []string{"id", "replica_id"},
+		},
+		// Widget: the model's own state and its per-field merge metadata.
+		{
+			Table:   "widgets",
+			Columns: []string{"id", "str", "str_hlc", "str_rep", "flag", "flag_hlc", "flag_rep", "n", "n_hlc", "n_rep", "n8", "n8_hlc", "n8_rep", "n16", "n16_hlc", "n16_rep", "n32", "n32_hlc", "n32_rep", "n64", "n64_hlc", "n64_rep", "u8", "u8_hlc", "u8_rep", "u16", "u16_hlc", "u16_rep", "u32", "u32_hlc", "u32_rep", "f32", "f32_hlc", "f32_rep", "f64", "f64_hlc", "f64_rep", "ref", "ref_hlc", "ref_rep", "seen", "seen_hlc", "seen_rep", "raw", "raw_hlc", "raw_rep", "attn_hash", "attn_hlc", "attn_rep", "gone", "gone_hlc", "gone_rep", "created_hlc", "updated_hlc"},
+			Key:     []string{"id"},
 		},
 	}
 }
