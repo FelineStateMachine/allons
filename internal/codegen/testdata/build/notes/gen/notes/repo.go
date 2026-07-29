@@ -48,7 +48,7 @@ const (
 // appears as the fold of its per-replica rows, because it has no column of its
 // own; the fold names its tables through the constants above so that it stays
 // correlated against whatever the enclosing statement selects from.
-const selectColumns = "id, title, body, pinned, " + "(SELECT COALESCE(SUM(pos) - SUM(neg), 0) FROM " + viewsTable + " c WHERE c.workspace_id = " + table + ".workspace_id AND c.id = " + table + ".id)" + ", deleted, created_hlc, updated_hlc"
+const selectColumns = "id, title, body, pinned, rank, " + "(SELECT COALESCE(SUM(pos) - SUM(neg), 0) FROM " + viewsTable + " c WHERE c.workspace_id = " + table + ".workspace_id AND c.id = " + table + ".id)" + ", cover_hash, deleted, created_hlc, updated_hlc"
 
 // Note is one notes row as it is read. Every accessor is a value
 // receiver over an unexported field, so the type is inert: it can be rendered,
@@ -61,7 +61,9 @@ type Note struct {
 	title     string
 	body      string
 	pinned    bool
+	rank      float64
 	views     int64
+	cover     local.Blob
 	deleted   bool
 	createdAt local.HLC
 	updatedAt local.HLC
@@ -80,8 +82,14 @@ func (n Note) Body() string { return n.body }
 // Pinned returns Note.Pinned, whose replicated type is `lww`.
 func (n Note) Pinned() bool { return n.pinned }
 
+// Rank returns Note.Rank, whose replicated type is `lww`.
+func (n Note) Rank() float64 { return n.rank }
+
 // Views returns Note.Views, whose replicated type is `counter`.
 func (n Note) Views() int64 { return n.views }
+
+// Cover returns Note.Cover, whose replicated type is `blob`.
+func (n Note) Cover() local.Blob { return n.cover }
 
 // Deleted returns Note.Deleted, whose replicated type is `tombstone`.
 func (n Note) Deleted() bool { return n.deleted }
@@ -112,12 +120,15 @@ type rowScanner interface {
 // read rather than going back for it.
 func scanNote(s rowScanner, extra ...any) (Note, error) {
 	var n Note
+	var vCover []byte
 	dest := []any{
 		&n.id,
 		&n.title,
 		&n.body,
 		&n.pinned,
+		&n.rank,
 		&n.views,
+		&vCover,
 		&n.deleted,
 		&n.createdAt,
 		&n.updatedAt,
@@ -125,6 +136,7 @@ func scanNote(s rowScanner, extra ...any) (Note, error) {
 	if err := s.Scan(append(dest, extra...)...); err != nil {
 		return Note{}, err
 	}
+	copy(n.cover.Hash[:], vCover)
 	return n, nil
 }
 
@@ -276,7 +288,7 @@ func (r *TxRepo) Create(opts ...Option) (Note, error) {
 	if err := applyOptions(u, opts); err != nil {
 		return Note{}, err
 	}
-	if err := u.insert(r.tx, id); err != nil {
+	if err := u.emit(r.tx, id); err != nil {
 		return Note{}, err
 	}
 	r.tx.Notify(TopicChanged, local.EntityRef{Model: table, ID: id, Fields: u.touched})
@@ -297,7 +309,7 @@ func (r *TxRepo) Update(id local.ID, opts ...Option) (Note, error) {
 	if err := applyOptions(u, opts); err != nil {
 		return Note{}, err
 	}
-	if err := u.update(r.tx, id); err != nil {
+	if err := u.emit(r.tx, id); err != nil {
 		return Note{}, err
 	}
 	r.tx.Notify(TopicChanged, local.EntityRef{Model: table, ID: id, Fields: u.touched})

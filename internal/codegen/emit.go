@@ -57,7 +57,6 @@ type genField struct {
 	Name       string // Go field name, e.g. "Title"
 	Var        string // hidden read-type field, e.g. "title"
 	Column     string
-	Meta       string // stem for the _hlc and _rep columns
 	Kind       local.Kind
 	GoType     string
 	SQLType    string
@@ -78,11 +77,6 @@ type genField struct {
 	ScanDecl string // temporary declaration, empty when scanned straight in
 	ScanDest string
 	ScanPost string // conversion from the temporary into the read type
-
-	// ZeroDecl declares the insert's value variable holding this field's Go
-	// zero, for the case where nothing set it. Every value column is NOT NULL,
-	// so the zero has to be a real value rather than a nil interface.
-	ZeroDecl string
 
 	QueryInit string // composite literal for the package-level predicate var
 	Verbs     string // unexported type name of the update verb namespace
@@ -127,20 +121,39 @@ type genModel struct {
 	// SelectColumns is a Go expression, not a literal — see genField.SelectGo.
 	SelectColumns string
 
-	// The INSERT is assembled here rather than in the template so that the
-	// column list, the placeholders, and the argument expressions cannot drift
-	// out of step with one another.
-	InsertColumns string
-	InsertMarks   string
-	InsertArgs    []string
-	SetCap        int
+	// ── the operation layer (codec.go, reducer.go) ──────────────────────────
+	//
+	// Built by buildOps. A repository does not write rows: it builds a payload,
+	// emits an operation, and the reducer writes (DESIGN.md rule 2, §7.4), so
+	// everything below is what the two halves of that path need.
 
-	// Which of the transaction's clock and identity the emitted statements
-	// actually reference. A model with nothing but an identifier references
-	// neither, and Go does not tolerate an unused local.
-	NeedsRep       bool
-	NeedsHLCInsert bool
-	NeedsHLCUpdate bool
+	KindCreate string
+	KindUpdate string
+	KindDelete string
+
+	// Ops is every field an operation payload can carry, in field-number order,
+	// deprecated fields included — a deprecated field has left the Go API but
+	// not the wire (DESIGN.md §5.3).
+	Ops         []opField
+	OpRegisters []opField
+	OpSets      []opField
+	OpCounters  []opField
+	// OpTombstone is the delete operation's whole payload, or nil for a model
+	// with no delete flag.
+	OpTombstone *opField
+
+	MaterializeStmt string
+	CreatedStmt     string
+	UpdatedStmt     string
+
+	// Which locals the merge function actually references. Go does not tolerate
+	// an unused one, and a model with nothing but a counter references no clock.
+	MergeNeedsHLC bool
+	MergeNeedsRep bool
+
+	// ChangedExpr is the test for "this update carries something", which is what
+	// keeps a form somebody opened and closed out of every peer's log.
+	ChangedExpr string
 }
 
 func (m genModel) HasSets() bool     { return len(m.Sets) > 0 }
@@ -212,34 +225,7 @@ func build(m local.Model) genModel {
 		g.IDVar, g.IDField, g.IDColumn = id.Var, id.Name, id.Column
 	}
 
-	// INSERT: workspace and identifier first — the scope every generated
-	// statement binds — then one value-plus-metadata triple per register.
-	cols := []string{"workspace_id", "id"}
-	args := []string{"tx.WorkspaceID()", "id"}
-	triple := func(f genField) {
-		cols = append(cols, f.Column, f.Meta+"_hlc", f.Meta+"_rep")
-		args = append(args, f.Var+"Value", f.Var+"HLC", f.Var+"Rep")
-	}
-	for _, f := range g.Registers {
-		triple(f)
-	}
-	if g.Tombstone != nil {
-		triple(*g.Tombstone)
-	}
-	for _, f := range []*genField{g.Created, g.Updated} {
-		if f != nil {
-			cols = append(cols, f.Column)
-			args = append(args, "hlc")
-		}
-	}
-	g.InsertColumns = strings.Join(cols, ", ")
-	g.InsertMarks = strings.TrimSuffix(strings.Repeat("?, ", len(cols)), ", ")
-	g.InsertArgs = args
-
-	g.NeedsRep = len(g.Registers) > 0 || g.Tombstone != nil
-	g.NeedsHLCInsert = g.NeedsRep || g.Created != nil || g.Updated != nil
-	g.NeedsHLCUpdate = g.NeedsRep || g.Updated != nil
-	g.SetCap = 3*(len(g.Registers)+1) + 1
+	buildOps(&g, m)
 	return g
 }
 
@@ -248,7 +234,6 @@ func buildGenField(m local.Model, f local.Field) genField {
 		Name:       f.Name,
 		Var:        lowerCamel(f.Name),
 		Column:     f.Column,
-		Meta:       metaPrefix(f),
 		Kind:       f.Kind,
 		GoType:     f.GoType,
 		SQLType:    f.SQLType,
@@ -287,7 +272,6 @@ func buildGenField(m local.Model, f local.Field) genField {
 
 	case local.KindTombstone:
 		g.ScanDest = "&" + recv + "." + g.Var
-		g.ZeroDecl = "var " + g.Var + "Value " + f.GoType
 		g.QueryInit = fmt.Sprintf("local.BoolField{Column: %q}", f.Column)
 
 	case local.KindCreated, local.KindUpdated:
@@ -301,16 +285,12 @@ func buildGenField(m local.Model, f local.Field) genField {
 		// owns; the replicated part of a Blob is its content hash alone
 		// (DESIGN.md §8.5).
 		g.ScanPost = fmt.Sprintf("copy(%s.%s.Hash[:], %s)", recv, g.Var, tmp)
-		// An empty blob rather than a nil slice: the column is NOT NULL, and a
-		// nil []byte binds as NULL.
-		g.ZeroDecl = g.Var + "Value := []byte{}"
 
 	default: // lww
 		// Every value column is NOT NULL with the Go zero as its default, so
 		// there is nothing nullable left to unwrap and the scan target is the
 		// read type's own field.
 		g.ScanDest = "&" + recv + "." + g.Var
-		g.ZeroDecl = "var " + g.Var + "Value " + f.GoType
 		g.QueryInit = predicateType(f.GoType, f.Column)
 	}
 	return g

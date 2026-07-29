@@ -1,0 +1,230 @@
+package local
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+
+	"github.com/FelineStateMachine/allons/local/oplog"
+)
+
+// The write path, entire.
+//
+//	repository method → Emit → sign → append to ops → reducer → materialized state
+//
+// A repository does not write rows. It emits an operation, and the reducer
+// writes. That is not indirection for its own sake: it is what makes a local
+// write and a remote write the same event, so state after a local commit is
+// exactly what a peer applying the same operation arrives at (DESIGN.md rule 2,
+// §7.4).
+//
+// The temptation this design exists to refuse is a fast path — write the row
+// directly *and* append the operation, since we already know the answer. That
+// is two writers, and two writers is where divergence lives: the moment the
+// direct path and the reducer disagree about anything, one replica is wrong and
+// nothing detects it short of a fingerprint mismatch.
+
+// Emit signs an operation, appends it to the log, and reduces it into
+// materialized state, all inside the caller's transaction.
+//
+// Used by generated code. Authors reach this through a typed repository, whose
+// options make an impossible mutation fail to compile.
+func (tx *Tx) Emit(kind string, payload []byte) (OpID, error) {
+	if err := oplog.ValidateKind(kind); err != nil {
+		return OpID{}, err
+	}
+	if max := tx.ws.app.limits.MaxOpPayload; len(payload) > max {
+		return OpID{}, Reject(ReasonPayloadTooLarge,
+			fmt.Sprintf("%s payload is %d bytes, over the %d-byte limit", kind, len(payload), max))
+	}
+
+	seq, err := tx.nextSeq()
+	if err != nil {
+		return OpID{}, err
+	}
+
+	env := oplog.Envelope{
+		WorkspaceID: oplog.WorkspaceID(tx.ws.id),
+		ReplicaID:   oplog.ReplicaID(tx.ws.replicaID),
+		Seq:         seq,
+		HLC:         oplog.HLC(tx.hlc),
+		SchemaVer:   tx.ws.app.cfg.Schema.AppSchemaVersion,
+		EpochID:     tx.ws.epochID,
+		Kind:        kind,
+		Payload:     payload,
+	}
+	if err := env.Sign(tx.ws.signingKey); err != nil {
+		return OpID{}, fmt.Errorf("local: sign %s: %w", kind, err)
+	}
+
+	// Apply takes the same path an inbound operation takes. The only thing
+	// local authorship changes is that the signature was produced a moment ago
+	// rather than by somebody else — and it is still verified, because a path
+	// that trusts its own input is a path that stops being tested.
+	if _, err := tx.apply(env); err != nil {
+		return OpID{}, err
+	}
+	return OpID(env.OpID), nil
+}
+
+// nextSeq allocates this replica's next sequence number. Sequences are gapless
+// and monotonic per (workspace, replica), which is what lets a peer express
+// what it is missing as a contiguous range rather than a set of identifiers
+// (DESIGN.md §8.3).
+//
+// It is allocated inside the transaction, so a rolled-back commit does not burn
+// a sequence number and leave a permanent hole that every peer would wait
+// forever to have filled.
+func (tx *Tx) nextSeq() (uint64, error) {
+	var next uint64
+	err := tx.sqlTx.QueryRowContext(tx.ctx,
+		`SELECT next_seq FROM replica_seq WHERE workspace_id = ?`, tx.ws.id).Scan(&next)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		next = 1
+	case err != nil:
+		return 0, fmt.Errorf("local: read replica sequence: %w", err)
+	}
+
+	if _, err := tx.sqlTx.ExecContext(tx.ctx,
+		`INSERT INTO replica_seq (workspace_id, next_seq, last_hlc) VALUES (?, ?, ?)
+		 ON CONFLICT (workspace_id) DO UPDATE SET next_seq = ?, last_hlc = ?`,
+		tx.ws.id, next+1, uint64(tx.hlc), next+1, uint64(tx.hlc)); err != nil {
+		return 0, fmt.Errorf("local: advance replica sequence: %w", err)
+	}
+	tx.emitted++
+	return next, nil
+}
+
+// apply is DESIGN.md §7.4's pipeline, and the ordering of its steps is the
+// specification rather than an implementation detail. Verification precedes
+// decoding so that a malformed payload from an unauthenticated sender is never
+// parsed; the duplicate check precedes verification because it is a primary-key
+// lookup and signature verification is not.
+func (tx *Tx) apply(env oplog.Envelope) (ApplyResult, error) {
+	// 1. Already applied? A content-addressed op_id makes duplicate delivery
+	//    free — this is the whole cost of receiving an operation twice.
+	var exists int
+	err := tx.sqlTx.QueryRowContext(tx.ctx,
+		`SELECT 1 FROM ops WHERE op_id = ?`, OpID(env.OpID)).Scan(&exists)
+	switch {
+	case err == nil:
+		return AlreadyApplied, nil
+	case !errors.Is(err, sql.ErrNoRows):
+		return Rejected, fmt.Errorf("local: check for a duplicate operation: %w", err)
+	}
+
+	// 2. Verify before any expensive work, and before touching the payload.
+	if err := env.Verify(); err != nil {
+		return Rejected, Reject(ReasonBadSignature, err.Error())
+	}
+	if WorkspaceID(env.WorkspaceID) != tx.ws.id {
+		return Rejected, Reject(ReasonWorkspaceMismatch,
+			fmt.Sprintf("operation is for workspace %s", env.WorkspaceID.Short()))
+	}
+
+	// 3. Can we interpret it? An unknown kind, or one whose schema version is
+	//    beyond what our reducer declares readable, is stored unapplied rather
+	//    than guessed at — which is what turns an out-of-date peer from a
+	//    liability into a relay (DESIGN.md §10.2).
+	reducer, known := tx.ws.app.reducers[env.Kind]
+	switch {
+	case !known:
+		if err := tx.insertOp(env, false); err != nil {
+			return Rejected, err
+		}
+		return Quarantined, nil
+	case env.SchemaVer > reducer.SchemaVersion():
+		if err := tx.insertOp(env, false); err != nil {
+			return Rejected, err
+		}
+		return Quarantined, nil
+	}
+
+	// 4. Reduce. One reducer, one transaction, local and remote alike.
+	if err := reducer.Apply(tx, headerFrom(env), env.Payload); err != nil {
+		return Rejected, err
+	}
+	if err := tx.insertOp(env, true); err != nil {
+		return Rejected, err
+	}
+
+	// 5. Fold the reading into our clock so anything we author afterwards
+	//    sorts above what we have seen. Only for accepted operations: doing it
+	//    for rejected ones would let a peer with a broken clock drag ours
+	//    forward by sending garbage.
+	tx.ws.clock.Observe(HLC(env.HLC))
+	return Applied, nil
+}
+
+func (tx *Tx) insertOp(env oplog.Envelope, applied bool) error {
+	n := 0
+	if applied {
+		n = 1
+	}
+	_, err := tx.sqlTx.ExecContext(tx.ctx,
+		`INSERT OR IGNORE INTO ops
+		   (op_id, workspace_id, replica_id, seq, hlc, schema_ver, epoch_id,
+		    kind, payload, signature, received_at, applied)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		OpID(env.OpID), WorkspaceID(env.WorkspaceID), ReplicaID(env.ReplicaID),
+		int64(env.Seq), int64(env.HLC),
+		int64(env.SchemaVer), env.EpochID[:], env.Kind, env.Payload,
+		env.Signature[:], tx.ws.app.now().UnixMilli(), n)
+	if err != nil {
+		return fmt.Errorf("local: append operation %s: %w", env.OpID.Short(), err)
+	}
+	return tx.advanceHead(ReplicaID(env.ReplicaID), env.Seq)
+}
+
+// advanceHead records how much of a replica's sequence we hold. contiguous_seq
+// only moves when the gap fills, while max_seq tracks the frontier — which is
+// what lets the UI say "3 of 200 operations behind" rather than just "behind"
+// (DESIGN.md §8.3).
+func (tx *Tx) advanceHead(replica ReplicaID, seq uint64) error {
+	_, err := tx.sqlTx.ExecContext(tx.ctx,
+		`INSERT INTO peer_heads (workspace_id, replica_id, contiguous_seq, max_seq)
+		 VALUES (?, ?, ?, ?)
+		 ON CONFLICT (workspace_id, replica_id) DO UPDATE SET
+		   contiguous_seq = CASE WHEN excluded.contiguous_seq = peer_heads.contiguous_seq + 1
+		                         THEN excluded.contiguous_seq ELSE peer_heads.contiguous_seq END,
+		   max_seq = MAX(peer_heads.max_seq, excluded.max_seq)`,
+		tx.ws.id, replica, int64(seq), int64(seq))
+	if err != nil {
+		return fmt.Errorf("local: advance head for %s: %w", replica.Short(), err)
+	}
+	return nil
+}
+
+// Apply reduces an operation that arrived from a peer. It is the same function
+// a local commit reaches through Emit; nothing about the path differs.
+//
+// It exists as a method on Workspace because the sync engine, when it lands,
+// needs to hand operations in from outside a command.
+func (w *Workspace) Apply(ctx context.Context, env oplog.Envelope) (ApplyResult, error) {
+	var res ApplyResult
+	err := w.impl.commit(ctx, func(tx *Tx) error {
+		var err error
+		res, err = tx.apply(env)
+		return err
+	})
+	return res, err
+}
+
+// headerFrom narrows an envelope to what a reducer is allowed to see. The
+// payload and the signature are deliberately absent: a reducer that reached for
+// the signature would be re-deciding a question the pipeline already settled,
+// and one that re-parsed the payload would be doing its own job twice.
+func headerFrom(env oplog.Envelope) OpHeader {
+	return OpHeader{
+		OpID:        OpID(env.OpID),
+		WorkspaceID: WorkspaceID(env.WorkspaceID),
+		ReplicaID:   ReplicaID(env.ReplicaID),
+		Seq:         env.Seq,
+		HLC:         HLC(env.HLC),
+		SchemaVer:   env.SchemaVer,
+		EpochID:     env.EpochID,
+		Kind:        env.Kind,
+	}
+}

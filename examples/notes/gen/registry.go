@@ -12,6 +12,8 @@ import (
 	"fmt"
 
 	"github.com/FelineStateMachine/allons/local"
+
+	"github.com/FelineStateMachine/allons/examples/notes/gen/notes"
 )
 
 // The migrations are embedded from a copy under gen/ rather than referenced in
@@ -48,7 +50,7 @@ const (
 //
 // It is a literal, not something computed at startup, so that a change to it
 // shows up in review rather than in a field report (DESIGN.md §5.3).
-var schemaHash = [32]byte{0x48, 0xd9, 0xba, 0xd6, 0x88, 0x08, 0xe6, 0xe9, 0x35, 0xfb, 0x0c, 0x4b, 0xd6, 0x67, 0x06, 0xd3, 0xe1, 0x0d, 0x56, 0xd0, 0x36, 0x0f, 0x6f, 0xfa, 0x15, 0xb6, 0x90, 0x74, 0x19, 0xb1, 0xdc, 0x78}
+var schemaHash = [32]byte{0x8d, 0xfb, 0x1a, 0xaf, 0x78, 0x44, 0x30, 0x2f, 0x5b, 0x4c, 0x21, 0x83, 0xdd, 0x16, 0xca, 0x1e, 0x2a, 0x75, 0xb2, 0x53, 0x88, 0x00, 0x92, 0x1c, 0x75, 0xe5, 0x03, 0x16, 0xd1, 0xd8, 0x5e, 0xd6}
 
 // Schema returns the descriptor this application was generated from.
 func Schema() local.Schema {
@@ -59,7 +61,26 @@ func Schema() local.Schema {
 		Draft:                draft,
 		Models:               models(),
 		Migrations:           migrations{},
+		Reducers:             reducers(),
+		Fingerprint:          fingerprintTables(),
 	}
+}
+
+// reducers is the operation registry, one entry per kind.
+//
+// It is the only way materialized state changes. A repository emits an
+// operation and the reducer writes it, so a local write and a remote write are
+// the same event and a commit that returns has state a peer applying the same
+// operations arrives at (DESIGN.md rule 2, §7.4).
+//
+// A kind missing from this map is not an error at startup — it is a quarantine
+// at apply time, which is what lets an out-of-date peer relay operations it
+// cannot interpret (DESIGN.md §10.2). MustReducers refuses two reducers for one
+// kind, because a kind has exactly one owner.
+func reducers() local.Reducers {
+	var rs []local.Reducer
+	rs = append(rs, notes.Reducers(appSchemaVersion, appSchemaMinReadable)...)
+	return local.MustReducers(rs...)
 }
 
 // models returns the descriptor of every replicated entity, in name order.

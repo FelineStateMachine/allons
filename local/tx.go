@@ -22,6 +22,12 @@ type Tx struct {
 	// emits. One reading per transaction, so a multi-model command is a single
 	// point in logical time rather than a smear across several.
 	hlc HLC
+
+	// emitted counts the operations this transaction has appended, which is
+	// what gives each one its position within the transaction. Two operations
+	// sharing a transaction share an HLC, so the sequence number is what keeps
+	// their order total.
+	emitted uint64
 }
 
 type notice struct {

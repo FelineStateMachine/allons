@@ -264,7 +264,7 @@ func (r *TxRepo) Create(opts ...Option) ({{.Type}}, error) {
 	if err := applyOptions(u, opts); err != nil {
 		return {{.Type}}{}, err
 	}
-	if err := u.insert(r.tx, id); err != nil {
+	if err := u.emit(r.tx, id); err != nil {
 		return {{.Type}}{}, err
 	}
 	r.tx.Notify(TopicChanged, local.EntityRef{Model: table, ID: id, Fields: u.touched})
@@ -285,7 +285,7 @@ func (r *TxRepo) Update(id local.ID, opts ...Option) ({{.Type}}, error) {
 	if err := applyOptions(u, opts); err != nil {
 		return {{.Type}}{}, err
 	}
-	if err := u.update(r.tx, id); err != nil {
+	if err := u.emit(r.tx, id); err != nil {
 		return {{.Type}}{}, err
 	}
 	r.tx.Notify(TopicChanged, local.EntityRef{Model: table, ID: id, Fields: u.touched})
@@ -298,10 +298,9 @@ const updateTemplate = generatedHeader + `
 package {{.Package}}
 
 import (
-	"fmt"
-	"strings"
+{{if .OpSets}}	"fmt"
 
-	"github.com/FelineStateMachine/allons/local"
+{{end}}	"github.com/FelineStateMachine/allons/local"
 )
 
 // Option is one change to apply inside Create or Update. Options are ordinary
@@ -504,120 +503,98 @@ func Inc{{.Name}}(n int64) Option {
 	}
 }
 {{end}}
-// insert writes the whole row in one statement. A field this create did not
-// touch is stored as NULL with a zero clock, so the first real write from any
-// replica wins the merge against it rather than losing to a value nobody chose.
-func (u *{{.Type}}Update) insert(tx *local.Tx, id local.ID) error {
-	hlc, rep := int64(tx.HLC()), tx.ReplicaID()
-{{if not .NeedsRep}}{{if .NeedsHLCInsert}}	_ = rep
-{{else}}	_, _ = hlc, rep
-{{end}}{{end}}
-{{range .Registers}}	{{.ZeroDecl}}
-	var {{.Var}}Rep any
-	{{.Var}}HLC := int64(0)
-	if u.set{{.Name}} != nil {
-		{{.Var}}Value, {{.Var}}HLC, {{.Var}}Rep = {{if .IsBlob}}u.set{{.Name}}.Hash[:]{{else}}*u.set{{.Name}}{{end}}, hlc, rep
+// emit turns the accumulated changes into operations.
+//
+// This is the whole write path, and there is no other one. A repository does
+// not INSERT or UPDATE a row: it builds a payload, calls Emit, and the reducer
+// writes (DESIGN.md rule 2, §7.4). The row this method's caller reads back
+// afterwards is reduced state, not something written alongside it — which is why
+// a Commit that returns has state a peer applying the same operations arrives at.
+//
+// The refusal that matters here is the fast path: we already know the answer, so
+// writing the row directly *and* appending the operation would be quicker. That
+// is two writers, and the moment they disagree about anything one replica is
+// wrong with nothing to detect it short of a fingerprint mismatch.
+func (u *{{.Type}}Update) emit(tx *local.Tx, id local.ID) error {
+	p := Payload{ID: id}
+{{range .OpRegisters}}{{if not .Deprecated}}	p.{{.Name}} = u.set{{.Name}}
+{{end}}{{end}}{{range .OpCounters}}{{if not .Deprecated}}	if u.inc{{.Name}} != 0 {
+		delta := u.inc{{.Name}}
+		p.{{.Name}} = &delta
 	}
-{{end}}{{with .Tombstone}}	{{.ZeroDecl}}
-	var {{.Var}}Rep any
-	{{.Var}}HLC := int64(0)
-	if u.set{{.Name}} != nil {
-		{{.Var}}Value, {{.Var}}HLC, {{.Var}}Rep = *u.set{{.Name}}, hlc, rep
-	}
-{{end}}
-	stmt := "INSERT INTO " + table + " ({{.InsertColumns}}) VALUES ({{.InsertMarks}})"
-	if _, err := tx.Exec(stmt,
-{{range .InsertArgs}}		{{.}},
-{{end}}	); err != nil {
-		return fmt.Errorf("{{.Package}}: create: %w", err)
-	}
-	return u.writeSides(tx, id)
-}
-
-// update writes only what this update touched. An untouched column keeps its
-// clock, so a partial write cannot make a field nobody changed look newer than
-// it is.
-func (u *{{.Type}}Update) update(tx *local.Tx, id local.ID) error {
-	hlc, rep := int64(tx.HLC()), tx.ReplicaID()
-{{if not .NeedsRep}}{{if .NeedsHLCUpdate}}	_ = rep
-{{else}}	_, _ = hlc, rep
-{{end}}{{end}}	sets := make([]string, 0, {{.SetCap}})
-	args := make([]any, 0, {{.SetCap}})
-{{with .Updated}}
-	// The update clock is the maximum of every operation applied to the entity,
-	// so it moves forward and never back (DESIGN.md §7.3).
-	sets = append(sets, "{{.Column}} = MAX({{.Column}}, ?)")
-	args = append(args, hlc)
-{{end}}
-{{- range .Registers}}
-	if u.set{{.Name}} != nil {
-		sets = append(sets, "{{.Column}} = ?", "{{.Meta}}_hlc = ?", "{{.Meta}}_rep = ?")
-		args = append(args, {{if .IsBlob}}u.set{{.Name}}.Hash[:]{{else}}*u.set{{.Name}}{{end}}, hlc, rep)
-	}
-{{end}}
-{{- with .Tombstone}}
-	if u.set{{.Name}} != nil {
-		sets = append(sets, "{{.Column}} = ?", "{{.Meta}}_hlc = ?", "{{.Meta}}_rep = ?")
-		args = append(args, *u.set{{.Name}}, hlc, rep)
-	}
-{{end}}
-	if len(sets) > 0 {
-		args = append(args, tx.WorkspaceID(), id)
-		stmt := "UPDATE " + table + " SET " + strings.Join(sets, ", ") +
-			" WHERE workspace_id = ? AND id = ?"
-		if _, err := tx.Exec(stmt, args...); err != nil {
-			return fmt.Errorf("{{.Package}}: update %s: %w", id, err)
-		}
-	}
-	return u.writeSides(tx, id)
-}
-
-// writeSides applies the changes that live in their own tables: set elements
-// and per-replica counter accumulation.
-func (u *{{.Type}}Update) writeSides(tx *local.Tx, id local.ID) error {
-{{if .HasSideTables}}	ws, hlc := tx.WorkspaceID(), int64(tx.HLC())
-{{end}}
-{{- range .Sets}}
-	for _, element := range u.add{{.Name}} {
-		// The add-tag makes this add distinct from every other add of the same
-		// element, which is what lets a remove target only the adds it has
-		// observed. Once operations exist it becomes op_id‖index; until then a
-		// fresh identifier carries exactly the same uniqueness.
-		stmt := "INSERT INTO " + {{.SideConst}} +
-			" (workspace_id, id, element, tag, removed, hlc) VALUES (?, ?, ?, ?, 0, ?)" +
-			" ON CONFLICT(workspace_id, id, element, tag)" +
-			" DO UPDATE SET removed = 0, hlc = excluded.hlc"
-		if _, err := tx.Exec(stmt, ws, id, element, local.NewID(), hlc); err != nil {
-			return fmt.Errorf("{{$.Package}}: add {{.Name}}: %w", err)
-		}
-	}
+{{end}}{{end}}{{range .OpSets}}{{if not .Deprecated}}	p.Add{{.Name}} = u.add{{.Name}}
 	for _, element := range u.remove{{.Name}} {
-		stmt := "UPDATE " + {{.SideConst}} + " SET removed = 1, hlc = ?" +
-			" WHERE workspace_id = ? AND id = ? AND element = ? AND removed = 0"
-		if _, err := tx.Exec(stmt, hlc, ws, id, element); err != nil {
-			return fmt.Errorf("{{$.Package}}: remove {{.Name}}: %w", err)
+		// A remove names the add-tags this replica has *observed*, never the
+		// element. An add that has not reached this device is not named, so it
+		// survives the remove and the element stays present — add-wins
+		// (DESIGN.md §7.3).
+		observed, err := observedTags(tx, {{.SideConst}}, id, element)
+		if err != nil {
+			return err
+		}
+		p.Remove{{.Name}} = append(p.Remove{{.Name}}, SetRemoval{Element: element, Tags: observed})
+	}
+{{end}}{{end}}
+	changed := {{.ChangedExpr}}
+
+	// A create is always an operation: it is what brings the entity into
+	// existence and fixes its creation clock. An update that carries nothing is
+	// not one — appending it would put a row in every peer's log for a form
+	// somebody opened and closed.
+	if u.creating || changed {
+		kind := KindUpdate
+		if u.creating {
+			kind = KindCreate
+		}
+		if _, err := tx.Emit(kind, p.Encode()); err != nil {
+			return err
 		}
 	}
-{{end}}
-{{- range .Counters}}
-	if u.inc{{.Name}} != 0 {
-		pos, neg := u.inc{{.Name}}, int64(0)
-		if pos < 0 {
-			pos, neg = 0, -u.inc{{.Name}}
-		}
-		// Accumulating rather than assigning is what makes two replicas'
-		// increments commute, whatever order they arrive in.
-		stmt := "INSERT INTO " + {{.SideConst}} +
-			" (workspace_id, id, replica_id, pos, neg) VALUES (?, ?, ?, ?, ?)" +
-			" ON CONFLICT(workspace_id, id, replica_id)" +
-			" DO UPDATE SET pos = pos + excluded.pos, neg = neg + excluded.neg"
-		if _, err := tx.Exec(stmt, ws, id, tx.ReplicaID(), pos, neg); err != nil {
-			return fmt.Errorf("{{$.Package}}: increment {{.Name}}: %w", err)
+{{with .OpTombstone}}
+	// The delete flag travels as its own operation, so that a field edit racing
+	// a delete orders independently of it (DESIGN.md §7.3).
+	if u.set{{.Name}} != nil {
+		if _, err := tx.Emit(KindDelete, DeletePayload{ID: id, Deleted: *u.set{{.Name}}}.Encode()); err != nil {
+			return err
 		}
 	}
 {{end}}	return nil
 }
-`
+{{if .OpSets}}
+// observedTags reads the add-tags this replica currently holds for one element.
+//
+// Reading them when the operation is *authored* rather than when it is applied
+// is the entire content of "observed-remove": the set of tags is fixed at
+// authoring time and travels in the payload, so every replica removes exactly
+// what this author could see and nothing else. Deciding it at apply time would
+// make the result depend on what had arrived where, which is divergence.
+//
+// The order is the tag's own, so that two authors with the same observed set
+// produce the same bytes.
+func observedTags(tx *local.Tx, elementTable string, id local.ID, element string) ([][]byte, error) {
+	stmt := "SELECT tag FROM " + elementTable +
+		" WHERE workspace_id = ? AND id = ? AND element = ? AND removed = 0" +
+		" ORDER BY tag"
+	rows, err := tx.Query(stmt, tx.WorkspaceID(), id, element)
+	if err != nil {
+		return nil, fmt.Errorf("{{.Package}}: read add-tags: %w", err)
+	}
+	defer rows.Close()
+
+	var out [][]byte
+	for rows.Next() {
+		var tag []byte
+		if err := rows.Scan(&tag); err != nil {
+			return nil, fmt.Errorf("{{.Package}}: read add-tags: %w", err)
+		}
+		out = append(out, tag)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("{{.Package}}: read add-tags: %w", err)
+	}
+	return out, nil
+}
+{{end}}`
 
 const queryTemplate = generatedHeader + `
 

@@ -22,9 +22,37 @@ type registryData struct {
 	Hash                 string   // Go byte-array literal
 	Migrations           []string // Go composite literals, in application order
 	ModelLiterals        []string
+
+	// Packages are the generated model packages this registry imports in order
+	// to register their reducers. The direction is one-way: gen imports
+	// gen/<model> and never the reverse, which is the same rule DESIGN.md §5.1
+	// states for projections and effects.
+	Packages []modelPackage
 }
 
-func buildRegistry(p *plan, hash [32]byte) registryData {
+// modelPackage is one generated model package as the registry imports it.
+type modelPackage struct {
+	Name string // the package name, which is also the table name
+	Path string // the full import path
+}
+
+// fingerprintData is gen/fingerprint.go's context: the tables the write-model
+// hash covers, already rendered as Go literals.
+type fingerprintData struct {
+	Tables []fingerprintTable
+}
+
+// fingerprintTable is one table in the write model, with the columns hashed in
+// a fixed order and the key that makes row order deterministic.
+type fingerprintTable struct {
+	Model   string
+	What    string // "the model's own state", "the observed-remove set X", …
+	Table   string
+	Columns []string
+	Key     []string
+}
+
+func buildRegistry(p *plan, hash [32]byte, importBase string) registryData {
 	d := registryData{
 		Models:               p.Desired,
 		AppSchemaVersion:     p.AppSchemaVersion,
@@ -34,6 +62,10 @@ func buildRegistry(p *plan, hash [32]byte) registryData {
 	}
 	for _, m := range p.Desired {
 		d.ModelLiterals = append(d.ModelLiterals, modelLiteral(m))
+		d.Packages = append(d.Packages, modelPackage{
+			Name: m.Package,
+			Path: importBase + "/" + m.Package,
+		})
 	}
 	for _, f := range p.Sealed {
 		e, _ := p.Lock.entry(f.Number)
@@ -43,6 +75,69 @@ func buildRegistry(p *plan, hash [32]byte) registryData {
 	if p.DraftSQL != "" {
 		d.Migrations = append(d.Migrations, fmt.Sprintf(
 			"{Number: %d, Name: \"draft\", Draft: true}", p.DraftNumber))
+	}
+	return d
+}
+
+// buildFingerprint lists the tables the convergence hash covers.
+//
+// The write model and only the write model: materialized CRDT state and the
+// merge metadata beside it. Projections are deliberately absent — DESIGN.md §7.5
+// permits them to be order-dependent, so hashing one would make a perfectly
+// correct activity feed fail the convergence assertion of §13.3 for doing its
+// job. Views are absent for a duller reason: a view is a function of the tables
+// already here, so hashing it would only slow the check down.
+//
+// workspace_id is absent from every column list because the hash is computed per
+// workspace and the query already binds it.
+func buildFingerprint(models []local.Model) fingerprintData {
+	var d fingerprintData
+	for _, m := range models {
+		t := fingerprintTable{
+			Model:   m.Name,
+			What:    "the model's own state and its per-field merge metadata",
+			Table:   m.Table,
+			Columns: []string{"id"},
+			Key:     []string{"id"},
+		}
+		var sides []fingerprintTable
+		for _, f := range m.Fields {
+			switch f.Kind {
+			case local.KindID:
+				continue
+			case local.KindORSet:
+				sides = append(sides, fingerprintTable{
+					Model: m.Name,
+					What:  "the observed-remove set " + m.Name + "." + f.Name,
+					Table: setTable(m, f),
+					// removed and hlc are hashed too: a tag that one replica
+					// has marked removed and another has not is a divergence,
+					// and one whose clocks disagree is a merge that did not
+					// take the minimum it was supposed to.
+					Columns: []string{"id", "element", "tag", "removed", "hlc"},
+					Key:     []string{"id", "element", "tag"},
+				})
+				continue
+			case local.KindCounter:
+				sides = append(sides, fingerprintTable{
+					Model:   m.Name,
+					What:    "the per-replica accumulation of " + m.Name + "." + f.Name,
+					Table:   setTable(m, f),
+					Columns: []string{"id", "replica_id", "pos", "neg"},
+					Key:     []string{"id", "replica_id"},
+				})
+				continue
+			}
+			// Deprecated columns are hashed like any other. The column is still
+			// there, peers still merge into it, and a hash that skipped it would
+			// stop noticing a divergence the moment a field left the Go API.
+			t.Columns = append(t.Columns, f.Column)
+			if f.Kind.NeedsLWWMetadata() {
+				t.Columns = append(t.Columns, metaPrefix(f)+"_hlc", metaPrefix(f)+"_rep")
+			}
+		}
+		d.Tables = append(d.Tables, t)
+		d.Tables = append(d.Tables, sides...)
 	}
 	return d
 }
@@ -113,7 +208,9 @@ import (
 	"fmt"
 
 {{end}}	"github.com/FelineStateMachine/allons/local"
-)
+{{if .Packages}}
+{{range .Packages}}	{{quote .Path}}
+{{end}}{{end}})
 {{if .Migrations}}
 // The migrations are embedded from a copy under gen/ rather than referenced in
 // place, so that this package is self-contained and ` + "`" + `rm -rf gen && allons
@@ -160,7 +257,26 @@ func Schema() local.Schema {
 		Draft:                draft,
 		Models:               models(),
 		Migrations:           migrations{},
+		Reducers:             reducers(),
+		Fingerprint:          fingerprintTables(),
 	}
+}
+
+// reducers is the operation registry, one entry per kind.
+//
+// It is the only way materialized state changes. A repository emits an
+// operation and the reducer writes it, so a local write and a remote write are
+// the same event and a commit that returns has state a peer applying the same
+// operations arrives at (DESIGN.md rule 2, §7.4).
+//
+// A kind missing from this map is not an error at startup — it is a quarantine
+// at apply time, which is what lets an out-of-date peer relay operations it
+// cannot interpret (DESIGN.md §10.2). MustReducers refuses two reducers for one
+// kind, because a kind has exactly one owner.
+func reducers() local.Reducers {
+	var rs []local.Reducer
+{{range .Packages}}	rs = append(rs, {{.Name}}.Reducers(appSchemaVersion, appSchemaMinReadable)...)
+{{end}}	return local.MustReducers(rs...)
 }
 
 // models returns the descriptor of every replicated entity, in name order.
@@ -198,4 +314,45 @@ func (migrations) Migrations() ([]local.Migration, error) {
 	}
 	return out, nil
 {{end}}}
+`
+
+const fingerprintTemplate = generatedHeader + `
+
+package gen
+
+import "github.com/FelineStateMachine/allons/local"
+
+// The canonical state hash's inputs: which tables it reads, which columns of
+// each, and the order that makes the answer independent of physical layout.
+//
+// This is what EventuallyEqual compares (DESIGN.md §13.3). Two replicas that
+// have applied the same set of operations — in any order, with any duplicates —
+// must produce the same value, and a permutation test asserting it is the single
+// most valuable test in the framework.
+//
+// # The boundary that must not blur
+//
+// It covers the **write model only**: materialized CRDT state and the merge
+// metadata beside it. Projections are deliberately absent. DESIGN.md §7.5
+// permits a projection to be order-dependent — an activity feed is supposed to
+// reflect the order operations arrived in — so hashing one would make a
+// perfectly correct feed fail the convergence assertion for doing its job.
+// Views are absent too, for the duller reason that a view is a function of the
+// tables already listed here.
+//
+// The tables are generated rather than discovered at runtime. A hash that
+// enumerated sqlite_master would silently start covering the next table anyone
+// added, including a projection's.
+
+// fingerprintTables names the tables the write-model hash covers.
+func fingerprintTables() []local.FingerprintTable {
+	return []local.FingerprintTable{
+{{range .Tables}}		// {{.Model}}: {{.What}}.
+		{
+			Table:   {{quote .Table}},
+			Columns: []string{ {{range $i, $c := .Columns}}{{if $i}}, {{end}}{{quote $c}}{{end}} },
+			Key:     []string{ {{range $i, $c := .Key}}{{if $i}}, {{end}}{{quote $c}}{{end}} },
+		},
+{{end}}	}
+}
 `

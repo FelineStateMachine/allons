@@ -36,6 +36,8 @@ var (
 	Tags = local.SetField{ElemTable: tagsTable, OwnerTable: table}
 	// Pinned filters on Note.Pinned (lww).
 	Pinned = local.BoolField{Column: "pinned"}
+	// Rank filters on Note.Rank (lww).
+	Rank = local.NumField{Column: "rank"}
 	// Views filters on Note.Views (counter).
 	Views = local.NumField{Column: "(SELECT COALESCE(SUM(pos) - SUM(neg), 0) FROM " + viewsTable + " c WHERE c.workspace_id = " + table + ".workspace_id AND c.id = " + table + ".id)"}
 	// Deleted filters on Note.Deleted (tombstone).

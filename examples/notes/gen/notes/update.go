@@ -4,7 +4,6 @@ package notes
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/FelineStateMachine/allons/local"
 )
@@ -261,145 +260,101 @@ func IncViews(n int64) Option {
 	}
 }
 
-// insert writes the whole row in one statement. A field this create did not
-// touch is stored as NULL with a zero clock, so the first real write from any
-// replica wins the merge against it rather than losing to a value nobody chose.
-func (u *NoteUpdate) insert(tx *local.Tx, id local.ID) error {
-	hlc, rep := int64(tx.HLC()), tx.ReplicaID()
-
-	var titleValue string
-	var titleRep any
-	titleHLC := int64(0)
-	if u.setTitle != nil {
-		titleValue, titleHLC, titleRep = *u.setTitle, hlc, rep
-	}
-	var bodyValue string
-	var bodyRep any
-	bodyHLC := int64(0)
-	if u.setBody != nil {
-		bodyValue, bodyHLC, bodyRep = *u.setBody, hlc, rep
-	}
-	var pinnedValue bool
-	var pinnedRep any
-	pinnedHLC := int64(0)
-	if u.setPinned != nil {
-		pinnedValue, pinnedHLC, pinnedRep = *u.setPinned, hlc, rep
-	}
-	var deletedValue bool
-	var deletedRep any
-	deletedHLC := int64(0)
-	if u.setDeleted != nil {
-		deletedValue, deletedHLC, deletedRep = *u.setDeleted, hlc, rep
-	}
-
-	stmt := "INSERT INTO " + table + " (workspace_id, id, title, title_hlc, title_rep, body, body_hlc, body_rep, pinned, pinned_hlc, pinned_rep, deleted, deleted_hlc, deleted_rep, created_hlc, updated_hlc) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-	if _, err := tx.Exec(stmt,
-		tx.WorkspaceID(),
-		id,
-		titleValue,
-		titleHLC,
-		titleRep,
-		bodyValue,
-		bodyHLC,
-		bodyRep,
-		pinnedValue,
-		pinnedHLC,
-		pinnedRep,
-		deletedValue,
-		deletedHLC,
-		deletedRep,
-		hlc,
-		hlc,
-	); err != nil {
-		return fmt.Errorf("notes: create: %w", err)
-	}
-	return u.writeSides(tx, id)
-}
-
-// update writes only what this update touched. An untouched column keeps its
-// clock, so a partial write cannot make a field nobody changed look newer than
-// it is.
-func (u *NoteUpdate) update(tx *local.Tx, id local.ID) error {
-	hlc, rep := int64(tx.HLC()), tx.ReplicaID()
-	sets := make([]string, 0, 13)
-	args := make([]any, 0, 13)
-
-	// The update clock is the maximum of every operation applied to the entity,
-	// so it moves forward and never back (DESIGN.md §7.3).
-	sets = append(sets, "updated_hlc = MAX(updated_hlc, ?)")
-	args = append(args, hlc)
-
-	if u.setTitle != nil {
-		sets = append(sets, "title = ?", "title_hlc = ?", "title_rep = ?")
-		args = append(args, *u.setTitle, hlc, rep)
-	}
-
-	if u.setBody != nil {
-		sets = append(sets, "body = ?", "body_hlc = ?", "body_rep = ?")
-		args = append(args, *u.setBody, hlc, rep)
-	}
-
-	if u.setPinned != nil {
-		sets = append(sets, "pinned = ?", "pinned_hlc = ?", "pinned_rep = ?")
-		args = append(args, *u.setPinned, hlc, rep)
-	}
-
-	if u.setDeleted != nil {
-		sets = append(sets, "deleted = ?", "deleted_hlc = ?", "deleted_rep = ?")
-		args = append(args, *u.setDeleted, hlc, rep)
-	}
-
-	if len(sets) > 0 {
-		args = append(args, tx.WorkspaceID(), id)
-		stmt := "UPDATE " + table + " SET " + strings.Join(sets, ", ") +
-			" WHERE workspace_id = ? AND id = ?"
-		if _, err := tx.Exec(stmt, args...); err != nil {
-			return fmt.Errorf("notes: update %s: %w", id, err)
-		}
-	}
-	return u.writeSides(tx, id)
-}
-
-// writeSides applies the changes that live in their own tables: set elements
-// and per-replica counter accumulation.
-func (u *NoteUpdate) writeSides(tx *local.Tx, id local.ID) error {
-	ws, hlc := tx.WorkspaceID(), int64(tx.HLC())
-
-	for _, element := range u.addTags {
-		// The add-tag makes this add distinct from every other add of the same
-		// element, which is what lets a remove target only the adds it has
-		// observed. Once operations exist it becomes op_id‖index; until then a
-		// fresh identifier carries exactly the same uniqueness.
-		stmt := "INSERT INTO " + tagsTable +
-			" (workspace_id, id, element, tag, removed, hlc) VALUES (?, ?, ?, ?, 0, ?)" +
-			" ON CONFLICT(workspace_id, id, element, tag)" +
-			" DO UPDATE SET removed = 0, hlc = excluded.hlc"
-		if _, err := tx.Exec(stmt, ws, id, element, local.NewID(), hlc); err != nil {
-			return fmt.Errorf("notes: add Tags: %w", err)
-		}
-	}
-	for _, element := range u.removeTags {
-		stmt := "UPDATE " + tagsTable + " SET removed = 1, hlc = ?" +
-			" WHERE workspace_id = ? AND id = ? AND element = ? AND removed = 0"
-		if _, err := tx.Exec(stmt, hlc, ws, id, element); err != nil {
-			return fmt.Errorf("notes: remove Tags: %w", err)
-		}
-	}
-
+// emit turns the accumulated changes into operations.
+//
+// This is the whole write path, and there is no other one. A repository does
+// not INSERT or UPDATE a row: it builds a payload, calls Emit, and the reducer
+// writes (DESIGN.md rule 2, §7.4). The row this method's caller reads back
+// afterwards is reduced state, not something written alongside it — which is why
+// a Commit that returns has state a peer applying the same operations arrives at.
+//
+// The refusal that matters here is the fast path: we already know the answer, so
+// writing the row directly *and* appending the operation would be quicker. That
+// is two writers, and the moment they disagree about anything one replica is
+// wrong with nothing to detect it short of a fingerprint mismatch.
+func (u *NoteUpdate) emit(tx *local.Tx, id local.ID) error {
+	p := Payload{ID: id}
+	p.Title = u.setTitle
+	p.Body = u.setBody
+	p.Pinned = u.setPinned
 	if u.incViews != 0 {
-		pos, neg := u.incViews, int64(0)
-		if pos < 0 {
-			pos, neg = 0, -u.incViews
+		delta := u.incViews
+		p.Views = &delta
+	}
+	p.AddTags = u.addTags
+	for _, element := range u.removeTags {
+		// A remove names the add-tags this replica has *observed*, never the
+		// element. An add that has not reached this device is not named, so it
+		// survives the remove and the element stays present — add-wins
+		// (DESIGN.md §7.3).
+		observed, err := observedTags(tx, tagsTable, id, element)
+		if err != nil {
+			return err
 		}
-		// Accumulating rather than assigning is what makes two replicas'
-		// increments commute, whatever order they arrive in.
-		stmt := "INSERT INTO " + viewsTable +
-			" (workspace_id, id, replica_id, pos, neg) VALUES (?, ?, ?, ?, ?)" +
-			" ON CONFLICT(workspace_id, id, replica_id)" +
-			" DO UPDATE SET pos = pos + excluded.pos, neg = neg + excluded.neg"
-		if _, err := tx.Exec(stmt, ws, id, tx.ReplicaID(), pos, neg); err != nil {
-			return fmt.Errorf("notes: increment Views: %w", err)
+		p.RemoveTags = append(p.RemoveTags, SetRemoval{Element: element, Tags: observed})
+	}
+
+	changed := p.Title != nil ||
+		p.Body != nil ||
+		len(p.AddTags) > 0 ||
+		len(p.RemoveTags) > 0 ||
+		p.Pinned != nil ||
+		p.Views != nil
+
+	// A create is always an operation: it is what brings the entity into
+	// existence and fixes its creation clock. An update that carries nothing is
+	// not one — appending it would put a row in every peer's log for a form
+	// somebody opened and closed.
+	if u.creating || changed {
+		kind := KindUpdate
+		if u.creating {
+			kind = KindCreate
+		}
+		if _, err := tx.Emit(kind, p.Encode()); err != nil {
+			return err
+		}
+	}
+
+	// The delete flag travels as its own operation, so that a field edit racing
+	// a delete orders independently of it (DESIGN.md §7.3).
+	if u.setDeleted != nil {
+		if _, err := tx.Emit(KindDelete, DeletePayload{ID: id, Deleted: *u.setDeleted}.Encode()); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// observedTags reads the add-tags this replica currently holds for one element.
+//
+// Reading them when the operation is *authored* rather than when it is applied
+// is the entire content of "observed-remove": the set of tags is fixed at
+// authoring time and travels in the payload, so every replica removes exactly
+// what this author could see and nothing else. Deciding it at apply time would
+// make the result depend on what had arrived where, which is divergence.
+//
+// The order is the tag's own, so that two authors with the same observed set
+// produce the same bytes.
+func observedTags(tx *local.Tx, elementTable string, id local.ID, element string) ([][]byte, error) {
+	stmt := "SELECT tag FROM " + elementTable +
+		" WHERE workspace_id = ? AND id = ? AND element = ? AND removed = 0" +
+		" ORDER BY tag"
+	rows, err := tx.Query(stmt, tx.WorkspaceID(), id, element)
+	if err != nil {
+		return nil, fmt.Errorf("notes: read add-tags: %w", err)
+	}
+	defer rows.Close()
+
+	var out [][]byte
+	for rows.Next() {
+		var tag []byte
+		if err := rows.Scan(&tag); err != nil {
+			return nil, fmt.Errorf("notes: read add-tags: %w", err)
+		}
+		out = append(out, tag)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("notes: read add-tags: %w", err)
+	}
+	return out, nil
 }

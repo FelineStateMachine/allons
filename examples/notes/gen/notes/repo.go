@@ -276,7 +276,7 @@ func (r *TxRepo) Create(opts ...Option) (Note, error) {
 	if err := applyOptions(u, opts); err != nil {
 		return Note{}, err
 	}
-	if err := u.insert(r.tx, id); err != nil {
+	if err := u.emit(r.tx, id); err != nil {
 		return Note{}, err
 	}
 	r.tx.Notify(TopicChanged, local.EntityRef{Model: table, ID: id, Fields: u.touched})
@@ -297,7 +297,7 @@ func (r *TxRepo) Update(id local.ID, opts ...Option) (Note, error) {
 	if err := applyOptions(u, opts); err != nil {
 		return Note{}, err
 	}
-	if err := u.update(r.tx, id); err != nil {
+	if err := u.emit(r.tx, id); err != nil {
 		return Note{}, err
 	}
 	r.tx.Notify(TopicChanged, local.EntityRef{Model: table, ID: id, Fields: u.touched})

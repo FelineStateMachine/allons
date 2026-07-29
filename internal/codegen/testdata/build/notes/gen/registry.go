@@ -12,6 +12,8 @@ import (
 	"fmt"
 
 	"github.com/FelineStateMachine/allons/local"
+
+	"github.com/FelineStateMachine/allons/internal/codegen/testdata/build/notes/gen/notes"
 )
 
 // The migrations are embedded from a copy under gen/ rather than referenced in
@@ -26,7 +28,7 @@ const (
 	// appSchemaVersion is the semantic version of this application's
 	// operations, and what HELLO negotiates. Adding a field bumps it; adding a
 	// projection or a local index does not (DESIGN.md §6.3).
-	appSchemaVersion = 1
+	appSchemaVersion = 2
 
 	// appSchemaMinReadable is the oldest version whose operations this build can
 	// still reduce. Migrations are additive-only and unknown operations
@@ -48,7 +50,7 @@ const (
 //
 // It is a literal, not something computed at startup, so that a change to it
 // shows up in review rather than in a field report (DESIGN.md §5.3).
-var schemaHash = [32]byte{0x48, 0xd9, 0xba, 0xd6, 0x88, 0x08, 0xe6, 0xe9, 0x35, 0xfb, 0x0c, 0x4b, 0xd6, 0x67, 0x06, 0xd3, 0xe1, 0x0d, 0x56, 0xd0, 0x36, 0x0f, 0x6f, 0xfa, 0x15, 0xb6, 0x90, 0x74, 0x19, 0xb1, 0xdc, 0x78}
+var schemaHash = [32]byte{0x98, 0x85, 0xb2, 0xad, 0xaa, 0x78, 0x55, 0xb9, 0xd6, 0x48, 0x2a, 0x6f, 0xd2, 0xb6, 0x05, 0x76, 0xce, 0x87, 0x9d, 0xc3, 0xf5, 0x78, 0x61, 0x31, 0xba, 0x80, 0x1b, 0xa8, 0x18, 0x82, 0xc6, 0x92}
 
 // Schema returns the descriptor this application was generated from.
 func Schema() local.Schema {
@@ -59,7 +61,26 @@ func Schema() local.Schema {
 		Draft:                draft,
 		Models:               models(),
 		Migrations:           migrations{},
+		Reducers:             reducers(),
+		Fingerprint:          fingerprintTables(),
 	}
+}
+
+// reducers is the operation registry, one entry per kind.
+//
+// It is the only way materialized state changes. A repository emits an
+// operation and the reducer writes it, so a local write and a remote write are
+// the same event and a commit that returns has state a peer applying the same
+// operations arrives at (DESIGN.md rule 2, §7.4).
+//
+// A kind missing from this map is not an error at startup — it is a quarantine
+// at apply time, which is what lets an out-of-date peer relay operations it
+// cannot interpret (DESIGN.md §10.2). MustReducers refuses two reducers for one
+// kind, because a kind has exactly one owner.
+func reducers() local.Reducers {
+	var rs []local.Reducer
+	rs = append(rs, notes.Reducers(appSchemaVersion, appSchemaMinReadable)...)
+	return local.MustReducers(rs...)
 }
 
 // models returns the descriptor of every replicated entity, in name order.
@@ -76,7 +97,10 @@ func models() []local.Model {
 				{Name: "Body", Column: "body", Kind: local.Kind("lww"), GoType: "string", SQLType: "TEXT"},
 				{Name: "Tags", Column: "tags", Kind: local.Kind("orset"), GoType: "[]string", SQLType: "TEXT", Elem: "string"},
 				{Name: "Pinned", Column: "pinned", Kind: local.Kind("lww"), GoType: "bool", SQLType: "INTEGER"},
+				{Name: "Rank", Column: "rank", Kind: local.Kind("lww"), GoType: "float64", SQLType: "REAL"},
 				{Name: "Views", Column: "views", Kind: local.Kind("counter"), GoType: "int64", SQLType: "INTEGER"},
+				{Name: "Cover", Column: "cover_hash", Kind: local.Kind("blob"), GoType: "local.Blob", SQLType: "BLOB"},
+				{Name: "Legacy", Column: "legacy", Kind: local.Kind("lww"), GoType: "string", SQLType: "TEXT", Deprecated: true},
 				{Name: "Deleted", Column: "deleted", Kind: local.Kind("tombstone"), GoType: "bool", SQLType: "INTEGER"},
 				{Name: "CreatedAt", Column: "created_hlc", Kind: local.Kind("created"), GoType: "local.HLC", SQLType: "INTEGER"},
 				{Name: "UpdatedAt", Column: "updated_hlc", Kind: local.Kind("updated"), GoType: "local.HLC", SQLType: "INTEGER"},
@@ -92,6 +116,7 @@ func models() []local.Model {
 // migrations/lock.json when each one was frozen.
 var sealed = []local.Migration{
 	{Number: 1, Name: "init", SHA256: "d036de596bba7a34451c0bbd0bb86094410a038fa0c2361a2cefce11ad5f9abd"},
+	{Number: 2, Name: "add_rank_cover_legacy", SHA256: "875bb9e26348fdd38e1bb2b986b463c13928a7b504fe36ca0a129b90e742a255"},
 }
 
 // migrations reads the embedded forward DDL. store applies it in number order

@@ -490,6 +490,9 @@ func reservedIdents(m local.Model) []string {
 		m.Name, m.Name + "Update", "Option", "Repo", "TxRepo", "Query",
 		"Predicate", "Order", "Cursor", "Of", "In", "When", "With",
 		"And", "Or", "Not", "Delete", "Restore", "TopicChanged",
+		// The operation layer (DESIGN.md §5.2's codec.go and reducer.go).
+		"KindCreate", "KindUpdate", "KindDelete",
+		"Payload", "DeletePayload", "SetRemoval", "Reducers",
 	}
 }
 

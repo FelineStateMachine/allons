@@ -2,6 +2,7 @@ package local
 
 import (
 	"context"
+	"crypto/ed25519"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -27,6 +28,17 @@ type workspaceImpl struct {
 	replicaID ReplicaID
 	userID    UserID
 	log       *slog.Logger
+
+	// signingKey signs every operation this device authors. It is the replica
+	// key: DESIGN.md §9.1 keeps a separate slot for a future split between
+	// device identity and op-signing identity, and until that split exists
+	// they are the same key rather than a copy of one.
+	signingKey ed25519.PrivateKey
+
+	// epochID is the compaction epoch operations are authored under. It is
+	// signed into every envelope, which is what lets a peer reject an
+	// operation from below its floor without consulting anybody (§12.1).
+	epochID [32]byte
 
 	mu      sync.RWMutex
 	closed  bool
@@ -78,14 +90,15 @@ func (a *appImpl) openWorkspaceAt(ctx context.Context, id WorkspaceID, name stri
 	}
 
 	w := &workspaceImpl{
-		app:       a,
-		id:        id,
-		dir:       dir,
-		store:     db,
-		replicaID: replica.replicaID(),
-		userID:    a.user.userID(),
-		log:       a.log.With(slog.String("workspace", id.Short())),
-		storage:   diag.Healthy,
+		app:        a,
+		id:         id,
+		dir:        dir,
+		store:      db,
+		replicaID:  replica.replicaID(),
+		signingKey: replica.priv,
+		userID:     a.user.userID(),
+		log:        a.log.With(slog.String("workspace", id.Short())),
+		storage:    diag.Healthy,
 	}
 	w.pub = &Workspace{impl: w}
 

@@ -173,6 +173,18 @@ type Schema struct {
 
 	// Migrations is the embedded forward DDL, in application order.
 	Migrations MigrationSource
+
+	// Reducers is the generated registry, one per operation kind. It is the
+	// only way materialized state changes: a repository emits an operation and
+	// the reducer writes, so a local write and a remote write are the same
+	// event (DESIGN.md rule 2, §7.4).
+	Reducers Reducers
+
+	// Fingerprint names the tables and columns the write-model hash covers.
+	// Projections are deliberately absent — they are permitted to be
+	// order-dependent, and hashing one would make a correct activity feed fail
+	// a convergence assertion (DESIGN.md §7.5, §13.3).
+	Fingerprint []FingerprintTable
 }
 
 // Model returns the named model.

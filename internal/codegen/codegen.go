@@ -103,7 +103,7 @@ func Generate(opts Options) (Result, error) {
 	}
 
 	hash := schemaHash(p)
-	set, err := buildFileset(p, models, hash)
+	set, err := buildFileset(p, models, hash, genImportBase(opts.Root))
 	if err != nil {
 		return Result{}, err
 	}
@@ -252,7 +252,15 @@ func refuseForbidden(p *plan) error {
 	return errf(cause.String(), action.String())
 }
 
-// schemaHash is BLAKE3 over the canonical descriptor.
+// schemaHash is BLAKE3 over the canonical descriptor plus the payload
+// field-number assignment.
+//
+// The assignment is here rather than in local.Schema.Canonical because nothing
+// at runtime re-derives it — the hash ships as a literal in gen/registry.go — and
+// because Canonical sorts fields by name, so reordering a struct changes no
+// hashed value while renumbering every payload field after the move. Two builds
+// that number a payload differently must hard-reject each other rather than read
+// one another's fields through the wrong names (DESIGN.md §10.2).
 //
 // A draft mixes its own digest in, so that a draft build cannot claim the hash
 // of any sealed build. That is what makes "a draft can only sync with an
@@ -265,6 +273,7 @@ func schemaHash(p *plan) [32]byte {
 		Models:               p.Desired,
 	}
 	h.Write([]byte(s.Canonical()))
+	h.Write([]byte(payloadCanonical(p.Desired)))
 	if p.DraftSQL != "" {
 		h.Write([]byte("draft\t" + sha256Hex([]byte(p.DraftSQL)) + "\n"))
 	}
@@ -273,22 +282,83 @@ func schemaHash(p *plan) [32]byte {
 	return out
 }
 
+// genImportBase is the Go import path of the project's gen/ directory, which
+// gen/registry.go needs in order to import each model package and register its
+// reducers.
+//
+// It is resolved here rather than passed in so that Generate works from a bare
+// project root — the CLI, `go generate`, and this package's own tests all reach
+// it the same way. The walk is the one in cmd/allons: the module root is the
+// nearest ancestor holding go.mod, and the project's path within it extends the
+// module path exactly as the Go toolchain resolves it.
+//
+// A project outside any module still generates. The import path is then written
+// relative, which does not build — but neither does a directory that is not in a
+// module, so the failure is already there and this does not add one.
+func genImportBase(root string) string {
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return "gen"
+	}
+	dir := abs
+	for {
+		if b, err := os.ReadFile(filepath.Join(dir, "go.mod")); err == nil {
+			mod := modulePath(string(b))
+			if mod == "" {
+				return "gen"
+			}
+			rel, err := filepath.Rel(dir, abs)
+			if err != nil || rel == "." {
+				return mod + "/gen"
+			}
+			return mod + "/" + filepath.ToSlash(rel) + "/gen"
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "gen"
+		}
+		dir = parent
+	}
+}
+
+// modulePath extracts the module path from go.mod's contents. A hand-rolled
+// scan rather than golang.org/x/mod: one line out of one file is a poor trade
+// for a module dependency, and the CLI already makes the same call.
+func modulePath(gomod string) string {
+	for _, line := range strings.Split(gomod, "\n") {
+		if i := strings.Index(line, "//"); i >= 0 {
+			line = line[:i]
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 2 && fields[0] == "module" {
+			return strings.Trim(fields[1], `"`)
+		}
+	}
+	return ""
+}
+
 func draftPath(number int) string {
 	return fmt.Sprintf("migrations/%04d_draft.sql", number)
 }
 
 // buildFileset produces every byte of one generation. Failures here happen
 // before anything is opened for writing, which is the atomicity guarantee.
-func buildFileset(p *plan, models []local.Model, hash [32]byte) (*fileset, error) {
+func buildFileset(p *plan, models []local.Model, hash [32]byte, importBase string) (*fileset, error) {
 	set := newFileset()
 
 	set.add("gen/schema.sql", []byte(schemaSQL(p.desired)))
 
-	registry, err := render("registry.go", registryTemplate, buildRegistry(p, hash))
+	registry, err := render("registry.go", registryTemplate, buildRegistry(p, hash, importBase))
 	if err != nil {
 		return nil, err
 	}
 	set.add("gen/registry.go", registry)
+
+	fingerprint, err := render("fingerprint.go", fingerprintTemplate, buildFingerprint(p.Desired))
+	if err != nil {
+		return nil, err
+	}
+	set.add("gen/fingerprint.go", fingerprint)
 
 	for _, m := range models {
 		g := build(m)
@@ -300,6 +370,8 @@ func buildFileset(p *plan, models []local.Model, hash [32]byte) (*fileset, error
 			{"repo.go", repoTemplate},
 			{"update.go", updateTemplate},
 			{"query.go", queryTemplate},
+			{"codec.go", codecTemplate},
+			{"reducer.go", reducerTemplate},
 		} {
 			out, err := render(m.Package+"/"+f.name, f.tmpl, g)
 			if err != nil {

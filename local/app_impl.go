@@ -30,6 +30,10 @@ type appImpl struct {
 
 	index *workspaceIndex
 
+	// reducers is the generated registry, built once from the schema. Nothing
+	// mutates it after Open, so it needs no lock.
+	reducers Reducers
+
 	mu       sync.RWMutex
 	open     map[WorkspaceID]*workspaceImpl
 	activeID WorkspaceID
@@ -105,14 +109,15 @@ func open(ctx context.Context, cfg Config) (*App, error) {
 	}
 
 	a := &appImpl{
-		cfg:     cfg,
-		dataDir: dataDir,
-		log:     log,
-		limits:  cfg.Limits,
-		now:     cfg.Clock,
-		user:    user,
-		index:   index,
-		open:    make(map[WorkspaceID]*workspaceImpl),
+		cfg:      cfg,
+		dataDir:  dataDir,
+		log:      log,
+		limits:   cfg.Limits,
+		now:      cfg.Clock,
+		user:     user,
+		index:    index,
+		open:     make(map[WorkspaceID]*workspaceImpl),
+		reducers: cfg.Schema.Reducers,
 		bus: events.NewBus(events.Options{
 			Now: cfg.Clock,
 		}),
