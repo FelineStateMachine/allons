@@ -28,6 +28,12 @@ type Tx struct {
 	// sharing a transaction share an HLC, so the sequence number is what keeps
 	// their order total.
 	emitted uint64
+
+	// applied counts the operations this transaction reduced, remote ones
+	// included. State-derived projections key on it: a transaction that reduced
+	// nothing has nothing to maintain, and refreshing one anyway would recompute
+	// the whole projection for a read (DESIGN.md §7.5).
+	applied int
 }
 
 type notice struct {

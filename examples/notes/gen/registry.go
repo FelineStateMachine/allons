@@ -14,6 +14,7 @@ import (
 	"github.com/FelineStateMachine/allons/local"
 
 	"github.com/FelineStateMachine/allons/examples/notes/gen/notes"
+	"github.com/FelineStateMachine/allons/examples/notes/projections"
 )
 
 // The migrations are embedded from a copy under gen/ rather than referenced in
@@ -62,8 +63,30 @@ func Schema() local.Schema {
 		Models:               models(),
 		Migrations:           migrations{},
 		Reducers:             reducers(),
+		Projections:          projectionRegistry(),
 		Fingerprint:          fingerprintTables(),
 	}
+}
+
+// projectionRegistry is the read model (DESIGN.md §7.5).
+//
+// It is not called projections, because the package it registers usually is —
+// a function shadowing the package it calls into is a compile error the author
+// did not write.
+//
+// Each one is maintained inside the same transaction as the reduction that
+// triggered it, so a query never observes materialized state and a projection
+// out of step with each other. None of it travels over the wire, which is why
+// adding or bumping one changes neither schema version and why none of it
+// enters the fingerprint (DESIGN.md §6.3, §7.5).
+//
+// The types are discovered by method set rather than by a registration call, so
+// a projection that exists is a projection that runs.
+func projectionRegistry() local.Projections {
+	return local.MustProjections(
+		projections.Activity{},  // op-derived
+		projections.TagFacets{}, // state-derived
+	)
 }
 
 // reducers is the operation registry, one entry per kind.

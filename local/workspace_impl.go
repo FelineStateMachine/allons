@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 
 	"github.com/FelineStateMachine/allons/local/diag"
 	"github.com/FelineStateMachine/allons/local/events"
@@ -39,6 +40,12 @@ type workspaceImpl struct {
 	// signed into every envelope, which is what lets a peer reject an
 	// operation from below its floor without consulting anybody (§12.1).
 	epochID [32]byte
+
+	// effects is the goroutine draining this workspace's outbox (§7.6). It is
+	// nil until App.Start, and an application that registers no effects never
+	// gets one. Atomic rather than under mu because the commit path reads it
+	// on every transaction and must not queue behind a status read.
+	effects atomic.Pointer[effectDispatcher]
 
 	mu      sync.RWMutex
 	closed  bool
@@ -114,6 +121,15 @@ func (a *appImpl) openWorkspaceAt(ctx context.Context, id WorkspaceID, name stri
 	}
 	w.clock = NewClock(last, a.now)
 
+	// Projections come into step before anything can query. One whose version
+	// moved is holding rows computed by code that is no longer in this build, and
+	// serving those is worse than the pause it costs to rebuild them
+	// (DESIGN.md §7.5).
+	if err := w.openProjections(ctx); err != nil {
+		db.Close(ctx)
+		return nil, err
+	}
+
 	// A cheap integrity probe on every open, per DESIGN.md §16.3. A failure is
 	// reported through Status rather than by refusing to open: the user needs
 	// a running window to be told what happened and where the file is.
@@ -134,7 +150,15 @@ func (a *appImpl) openWorkspaceAt(ctx context.Context, id WorkspaceID, name stri
 		return existing.pub, nil
 	}
 	a.open[id] = w
+	started, registered, policy := a.started, len(a.effects), a.effectPolicy
 	a.mu.Unlock()
+
+	// A workspace opened after Start gets its dispatcher here; one opened
+	// before gets it from startEffects. Either way there is exactly one per
+	// workspace (DESIGN.md §7.6).
+	if started && registered > 0 {
+		w.startDispatcher(policy)
+	}
 
 	return w.pub, nil
 }
@@ -236,6 +260,14 @@ func (w *workspaceImpl) commit(ctx context.Context, fn func(tx *Tx) error) error
 		if err := fn(tx); err != nil {
 			return err
 		}
+		// State-derived projections refresh once, here, with everything the
+		// transaction touched. The entity set is only complete now — a
+		// multi-model command emits several operations and the projection wants
+		// one consistent set — and it is still the same transaction, so the
+		// co-transactionality DESIGN.md §7.5 promises holds either way.
+		if err := tx.refreshProjections(); err != nil {
+			return err
+		}
 		_, err := sqlTx.ExecContext(ctx,
 			`INSERT INTO schema_meta (key, value) VALUES (?, ?)
 			 ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
@@ -250,6 +282,10 @@ func (w *workspaceImpl) commit(ctx context.Context, fn func(tx *Tx) error) error
 	// ordering is what guarantees a fragment refreshing on the event reads
 	// durable state rather than a write that is about to roll back.
 	w.publish(ctx, tx.notices)
+
+	// Same reason, one layer down: the dispatcher reads the outbox on its own
+	// connection, so waking it before the commit landed would show it nothing.
+	w.wakeEffects()
 	return nil
 }
 
@@ -306,6 +342,12 @@ func (w *workspaceImpl) close(ctx context.Context) error {
 	delete(w.app.open, w.id)
 	w.app.mu.Unlock()
 
+	// Before the store, always: a dispatcher recording an outcome against a
+	// closed database would log a failure for work that actually succeeded,
+	// and the row would then run again on the next start.
+	if d := w.effects.Load(); d != nil {
+		d.stop(ctx)
+	}
 	return w.store.Close(ctx)
 }
 

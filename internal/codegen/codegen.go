@@ -44,6 +44,11 @@ type Options struct {
 	// `allons generate --check`, the CI gate that fails on stale output and so
 	// makes committing generated code safe (DESIGN.md §5.3).
 	DryRun bool
+	// Progress receives one line before a step that takes noticeable time —
+	// today only the first `go tool sqlc`, which compiles sqlc. The package
+	// still prints nothing; the CLI decides what reaches the terminal
+	// (DESIGN.md §17.2).
+	Progress func(string)
 }
 
 // DraftInfo describes the unsealed migration a run left behind.
@@ -81,6 +86,10 @@ type Result struct {
 	// peers compare it against.
 	AppSchemaVersion uint32
 	Hash             [32]byte
+
+	// SQLC reports what the read-side step did: which queries the fence
+	// checked, and whether sqlc itself ran over them.
+	SQLC SQLCStatus
 }
 
 // Stale reports whether anything on disk differed from what was generated,
@@ -102,10 +111,33 @@ func Generate(opts Options) (Result, error) {
 		return Result{}, err
 	}
 
-	hash := schemaHash(p)
-	set, err := buildFileset(p, models, hash, genImportBase(opts.Root))
+	genImport := genImportBase(opts.Root)
+
+	// The read side is checked before anything is written, so a query that
+	// would mutate state fails the whole generation rather than shipping
+	// alongside output that looks fine (DESIGN.md §5.3).
+	queries, normalized, err := checkQueries(opts.Root, p.Desired)
 	if err != nil {
 		return Result{}, err
+	}
+	projections, err := scanProjections(opts.Root, genImport)
+	if err != nil {
+		return Result{}, err
+	}
+	if err := checkProjectionPackage(projections, p.Desired); err != nil {
+		return Result{}, err
+	}
+
+	hash := schemaHash(p)
+	set, err := buildFileset(p, models, hash, genImport, projections)
+	if err != nil {
+		return Result{}, err
+	}
+	if len(queries) > 0 {
+		set.add(sqlcConfigPath, sqlcConfig(p.Desired))
+		for path, content := range normalized {
+			set.add(path, content)
+		}
 	}
 
 	w, err := sync(opts.Root, set, opts.DryRun)
@@ -116,6 +148,7 @@ func Generate(opts Options) (Result, error) {
 		Changes:          p.Changes,
 		AppSchemaVersion: p.AppSchemaVersion,
 		Hash:             hash,
+		SQLC:             SQLCStatus{Queries: queries},
 	}
 	if err != nil {
 		return res, err
@@ -127,6 +160,15 @@ func Generate(opts Options) (Result, error) {
 			Destructive: len(p.Destructive) > 0,
 			Reasons:     p.Destructive,
 		}
+	}
+
+	// sqlc runs last, and only for real: it writes gen/db itself, so it needs
+	// gen/schema.sql on disk. --check compares what allons would write, and
+	// invoking a code generator is not that.
+	if len(queries) > 0 && !opts.DryRun {
+		status := runSQLC(opts.Root, opts.Progress)
+		status.Queries = queries
+		res.SQLC = status
 	}
 	return res, nil
 }
@@ -343,12 +385,12 @@ func draftPath(number int) string {
 
 // buildFileset produces every byte of one generation. Failures here happen
 // before anything is opened for writing, which is the atomicity guarantee.
-func buildFileset(p *plan, models []local.Model, hash [32]byte, importBase string) (*fileset, error) {
+func buildFileset(p *plan, models []local.Model, hash [32]byte, importBase string, projections *projectionSet) (*fileset, error) {
 	set := newFileset()
 
-	set.add("gen/schema.sql", []byte(schemaSQL(p.desired)))
+	set.add("gen/schema.sql", []byte(schemaSQL(p.desired)+projectionSQL(projections)))
 
-	registry, err := render("registry.go", registryTemplate, buildRegistry(p, hash, importBase))
+	registry, err := render("registry.go", registryTemplate, buildRegistry(p, hash, importBase, projections))
 	if err != nil {
 		return nil, err
 	}

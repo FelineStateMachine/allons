@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/FelineStateMachine/allons/examples/notes/gen/db"
 	"github.com/FelineStateMachine/allons/examples/notes/gen/notes"
 	"github.com/FelineStateMachine/allons/examples/notes/views"
 	"github.com/FelineStateMachine/allons/local"
@@ -53,9 +54,7 @@ type UpdateNoteForm struct {
 func (h *Handlers) ListNotes(w http.ResponseWriter, r *http.Request) error {
 	ws := local.WorkspaceFrom(r.Context())
 
-	// Filter and order one model: the generated repository. A join, an
-	// aggregate, or a search would go to a .sql file and sqlc instead — one
-	// file, not a wall (DESIGN.md §7.5).
+	// Filter and order one model: the generated repository.
 	list, err := notes.Of(ws).Query().
 		Where(notes.Deleted.Eq(false)).
 		OrderBy(notes.Pinned.Desc(), notes.UpdatedAt.Desc()).
@@ -65,7 +64,19 @@ func (h *Handlers) ListNotes(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 
-	return web.Render(w, r, views.Shell, views.NoteList(list))
+	// An aggregate is the repository's declared limit, so it goes to a .sql
+	// file and sqlc — one file, not a wall (DESIGN.md §7.5). It reads the
+	// tag_facets projection rather than counting rows per request, which is
+	// the whole reason that projection exists.
+	facets, err := db.New(ws.Read()).TopTags(r.Context(), db.TopTagsParams{
+		WorkspaceID: ws.ID(),
+		Limit:       10,
+	})
+	if err != nil {
+		return err
+	}
+
+	return web.Render(w, r, views.Shell, views.NoteList(list, facets))
 }
 
 func (h *Handlers) CreateNote(w http.ResponseWriter, r *http.Request) error {
@@ -96,7 +107,7 @@ func (h *Handlers) CreateNote(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	return web.Fragment(w, r, views.NoteList(list))
+	return web.Fragment(w, r, views.NoteList(list, nil))
 }
 
 func (h *Handlers) UpdateNote(w http.ResponseWriter, r *http.Request) error {

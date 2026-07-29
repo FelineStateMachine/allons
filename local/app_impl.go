@@ -34,6 +34,19 @@ type appImpl struct {
 	// mutates it after Open, so it needs no lock.
 	reducers Reducers
 
+	// projections is the generated read-model registry, in the name order
+	// NewProjections fixed. Like reducers it is built once and never mutated,
+	// and like reducers it is read on every applied operation.
+	projections Projections
+
+	// effects is the registry UseEffects installed, effectIndex the same by
+	// name. Both are frozen by Start — the apply path reads them on every
+	// operation without a lock, and a registry that changed under a running
+	// dispatcher would decide two operations' scopes differently.
+	effects      Effects
+	effectIndex  map[string]Effect
+	effectPolicy EffectPolicy
+
 	mu       sync.RWMutex
 	open     map[WorkspaceID]*workspaceImpl
 	activeID WorkspaceID
@@ -109,15 +122,16 @@ func open(ctx context.Context, cfg Config) (*App, error) {
 	}
 
 	a := &appImpl{
-		cfg:      cfg,
-		dataDir:  dataDir,
-		log:      log,
-		limits:   cfg.Limits,
-		now:      cfg.Clock,
-		user:     user,
-		index:    index,
-		open:     make(map[WorkspaceID]*workspaceImpl),
-		reducers: cfg.Schema.Reducers,
+		cfg:         cfg,
+		dataDir:     dataDir,
+		log:         log,
+		limits:      cfg.Limits,
+		now:         cfg.Clock,
+		user:        user,
+		index:       index,
+		open:        make(map[WorkspaceID]*workspaceImpl),
+		reducers:    cfg.Schema.Reducers,
+		projections: cfg.Schema.Projections,
 		bus: events.NewBus(events.Options{
 			Now: cfg.Clock,
 		}),
@@ -138,6 +152,16 @@ func open(ctx context.Context, cfg Config) (*App, error) {
 			a.mu.Lock()
 			a.activeID = id
 			a.mu.Unlock()
+		}
+	}
+
+	// Effects come from the schema, alongside reducers and projections, because
+	// all three are generated from the author's directories (DESIGN.md §5.1).
+	// UseEffects remains for a hand-written effect an application installs
+	// itself, and for tests.
+	if len(cfg.Schema.Effects) > 0 {
+		if err := a.useEffects(cfg.Schema.Effects, cfg.EffectPolicy); err != nil {
+			return nil, err
 		}
 	}
 
@@ -185,7 +209,11 @@ func (a *appImpl) start(ctx context.Context) error {
 
 	// v0.0.x has no networking at all: Start exists so that the lifecycle is
 	// the same shape here as it will be once the endpoint and the sync engine
-	// live behind it, rather than a second wiring path appearing later.
+	// live behind it, rather than a second wiring path appearing later. What
+	// it does start is one effect dispatcher per open workspace (§7.6), which
+	// is also where an outbox left mid-flight by a crash is recovered.
+	a.startEffects()
+
 	a.log.Info("started", slog.String("data_dir", a.dataDir))
 	return nil
 }
@@ -208,6 +236,13 @@ func (a *appImpl) close(ctx context.Context) error {
 	// one that skips a checkpoint (DESIGN.md §16.4).
 	ctx, cancel := context.WithTimeout(ctx, a.limits.ShutdownTimeout)
 	defer cancel()
+
+	// Effects first, and all of them in parallel: each dispatcher gets a short
+	// grace period to finish what is in flight, and serializing those grace
+	// periods across workspaces would spend the whole deadline on the first
+	// two. Anything still running is cancelled and recovered on the next start
+	// — that is what the outbox is for.
+	a.stopEffects(ctx, open)
 
 	var errs []error
 	for _, w := range open {

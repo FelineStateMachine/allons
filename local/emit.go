@@ -150,7 +150,25 @@ func (tx *Tx) apply(env oplog.Envelope) (ApplyResult, error) {
 		return Rejected, err
 	}
 
-	// 5. Fold the reading into our clock so anything we author afterwards
+	// 4a. Op-derived projections see the operation in the transaction that
+	//     reduced it, so a query never observes materialized state and a
+	//     projection out of step with each other. One that fails takes the
+	//     operation down with it, which is the only outcome that keeps that
+	//     promise (DESIGN.md §7.5).
+	if err := tx.applyProjections(headerFrom(env), env.Payload); err != nil {
+		return Rejected, err
+	}
+
+	// 5. Queue the effects this operation triggers, in this transaction. The
+	//    duplicate check at step 1 means an operation delivered twice reaches
+	//    here once, and the outbox's own uniqueness constraint catches the
+	//    case it does not — belt and braces, because an effect that fires
+	//    twice is the failure DESIGN.md §7.6 exists to prevent.
+	if err := tx.queueScopedEffects(env); err != nil {
+		return Rejected, err
+	}
+
+	// 6. Fold the reading into our clock so anything we author afterwards
 	//    sorts above what we have seen. Only for accepted operations: doing it
 	//    for rejected ones would let a peer with a broken clock drag ours
 	//    forward by sending garbage.

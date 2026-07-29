@@ -180,6 +180,20 @@ type Schema struct {
 	// event (DESIGN.md rule 2, §7.4).
 	Reducers Reducers
 
+	// Projections is the generated read-model registry (DESIGN.md §7.5). It is
+	// maintained inside the same transaction as the reduction that triggered
+	// it, and it is deliberately absent from Fingerprint below: adding or
+	// bumping one changes neither schema version, because nothing about a
+	// projection travels over the wire (DESIGN.md §6.3).
+	Projections Projections
+
+	// Effects is the generated registry of work an operation triggers but is
+	// not part of. Effects are local-only and never replicated, so like
+	// projections they cost nothing in protocol compatibility — but unlike
+	// projections one of them may reach the outside world, which is why scope
+	// is explicit rather than defaulted (DESIGN.md §7.6).
+	Effects Effects
+
 	// Fingerprint names the tables and columns the write-model hash covers.
 	// Projections are deliberately absent — they are permitted to be
 	// order-dependent, and hashing one would make a correct activity feed fail

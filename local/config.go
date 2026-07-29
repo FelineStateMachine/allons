@@ -47,6 +47,11 @@ type Config struct {
 	// value means safe defaults (DESIGN.md §16.1).
 	Limits Limits
 
+	// EffectPolicy bounds how hard the outbox retries. The zero value means
+	// DefaultEffectPolicy. The registry itself lives on Schema, because it is
+	// generated; only the retry budget is an application's to tune.
+	EffectPolicy EffectPolicy
+
 	// Sync configures the replication engine. Not yet used at v0.0.x, which
 	// has no networking at all.
 	Sync SyncConfig

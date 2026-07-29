@@ -48,6 +48,14 @@
     <p class="empty">No notes yet.</p>
   {{end}}
   {{range .Notes}}{{template "note-card" .}}{{end}}
+  {{if .Facets}}
+  <aside class="facets">
+    {{/* Maintained incrementally by the tag_facets projection, not counted
+         per request — which is the whole reason it is a projection. */}}
+    <h2>Tags</h2>
+    <ul>{{range .Facets}}<li>{{.Tag}} <span>{{.Notes}}</span></li>{{end}}</ul>
+  </aside>
+  {{end}}
 </section>
 {{end}}
 

@@ -28,6 +28,11 @@ type registryData struct {
 	// gen/<model> and never the reverse, which is the same rule DESIGN.md §5.1
 	// states for projections and effects.
 	Packages []modelPackage
+
+	// Projections is what scanning projections/ found, or nil when the project
+	// has none — which is the normal state until the first one is written
+	// (DESIGN.md §5.1).
+	Projections *projectionSet
 }
 
 // modelPackage is one generated model package as the registry imports it.
@@ -52,13 +57,14 @@ type fingerprintTable struct {
 	Key     []string
 }
 
-func buildRegistry(p *plan, hash [32]byte, importBase string) registryData {
+func buildRegistry(p *plan, hash [32]byte, importBase string, projections *projectionSet) registryData {
 	d := registryData{
 		Models:               p.Desired,
 		AppSchemaVersion:     p.AppSchemaVersion,
 		AppSchemaMinReadable: p.AppSchemaMinReadable,
 		Draft:                p.DraftSQL != "",
 		Hash:                 hashLiteral(hash),
+		Projections:          projections,
 	}
 	for _, m := range p.Desired {
 		d.ModelLiterals = append(d.ModelLiterals, modelLiteral(m))
@@ -210,7 +216,8 @@ import (
 {{end}}	"github.com/FelineStateMachine/allons/local"
 {{if .Packages}}
 {{range .Packages}}	{{quote .Path}}
-{{end}}{{end}})
+{{end}}{{end}}{{if .Projections}}	{{quote .Projections.ImportPath}}
+{{end}})
 {{if .Migrations}}
 // The migrations are embedded from a copy under gen/ rather than referenced in
 // place, so that this package is self-contained and ` + "`" + `rm -rf gen && allons
@@ -258,9 +265,31 @@ func Schema() local.Schema {
 		Models:               models(),
 		Migrations:           migrations{},
 		Reducers:             reducers(),
-		Fingerprint:          fingerprintTables(),
+{{if .Projections}}		Projections:          projectionRegistry(),
+{{end}}		Fingerprint:          fingerprintTables(),
 	}
 }
+{{if .Projections}}
+// projectionRegistry is the read model (DESIGN.md §7.5).
+//
+// It is not called projections, because the package it registers usually is —
+// a function shadowing the package it calls into is a compile error the author
+// did not write.
+//
+// Each one is maintained inside the same transaction as the reduction that
+// triggered it, so a query never observes materialized state and a projection
+// out of step with each other. None of it travels over the wire, which is why
+// adding or bumping one changes neither schema version and why none of it
+// enters the fingerprint (DESIGN.md §6.3, §7.5).
+//
+// The types are discovered by method set rather than by a registration call, so
+// a projection that exists is a projection that runs.
+func projectionRegistry() local.Projections {
+	return local.MustProjections(
+{{range .Projections.Decls}}		{{.Expr}}, // {{.Flavour}}-derived
+{{end}}	)
+}
+{{end}}
 
 // reducers is the operation registry, one entry per kind.
 //

@@ -10,6 +10,7 @@ import (
 	"html/template"
 	"io"
 
+	"github.com/FelineStateMachine/allons/examples/notes/gen/db"
 	"github.com/FelineStateMachine/allons/examples/notes/gen/notes"
 	"github.com/FelineStateMachine/allons/local"
 	"github.com/FelineStateMachine/allons/local/web"
@@ -44,13 +45,18 @@ func Shell(body web.Component) web.Component {
 }
 
 type listData struct {
-	Notes []notes.Note
+	Notes  []notes.Note
+	Facets []db.TopTagsRow
 }
 
 // NoteList renders the whole section, including the hx-trigger that refreshes
 // it when a note changes anywhere.
-func NoteList(list []notes.Note) web.Component {
-	return web.HTML(tmpl, "note-list", listData{Notes: list})
+//
+// Facets come from the tag_facets projection through sqlc rather than from the
+// repository: an aggregate is outside the single-model builder's declared
+// scope, which is the boundary DESIGN.md §7.5's table draws.
+func NoteList(list []notes.Note, facets []db.TopTagsRow) web.Component {
+	return web.HTML(tmpl, "note-list", listData{Notes: list, Facets: facets})
 }
 
 // NoteCard renders one note, which is what an edit swaps into place.

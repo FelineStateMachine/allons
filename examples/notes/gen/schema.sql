@@ -61,3 +61,36 @@ FROM notes v
 WHERE v.deleted = 0;
 
 CREATE INDEX notes_pinned_updated_hlc ON notes(pinned DESC, updated_hlc DESC) WHERE deleted = 0;
+
+-- ── projections ─────────────────────────────────────────────────────────
+--
+-- Local read model, maintained inside the transaction that reduced the
+-- operation (DESIGN.md §7.5). None of it travels over the wire, none of it
+-- enters the fingerprint, and none of it is migrated: each projection's own
+-- Migrate creates these at open, and a version bump drops and rebuilds them.
+-- They appear here so that a query can name one and sqlc can type it.
+
+CREATE TABLE IF NOT EXISTS activity (
+			workspace_id BLOB NOT NULL,
+			op_id        BLOB NOT NULL,
+			hlc          INTEGER NOT NULL,
+			replica_id   BLOB NOT NULL,
+			kind         TEXT NOT NULL,
+			entity       BLOB,
+			PRIMARY KEY (workspace_id, op_id)
+		) STRICT;
+
+		-- Ordered by HLC rather than by arrival, so a late operation from an
+		-- offline peer sorts into its real place rather than onto the end.
+		CREATE INDEX IF NOT EXISTS activity_by_time
+			ON activity(workspace_id, hlc DESC);
+
+CREATE TABLE IF NOT EXISTS tag_facets (
+			workspace_id BLOB NOT NULL,
+			tag          TEXT NOT NULL,
+			notes        INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (workspace_id, tag)
+		) STRICT;
+
+		CREATE INDEX IF NOT EXISTS tag_facets_by_count
+			ON tag_facets(workspace_id, notes DESC);

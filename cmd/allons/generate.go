@@ -30,7 +30,15 @@ func cmdGenerate(e *env, args []string) int {
 		return u.failWith(err, exitCodeFor(err))
 	}
 
-	res, err := codegen.Generate(codegen.Options{Root: proj.Root, DryRun: *check})
+	// sqlc is vendored through `go tool`, so the first invocation compiles it.
+	// Saying so beats silence: a developer who thinks the generator has hung
+	// reaches for Ctrl-C, and §17.2's whole point is that the tool is quiet when
+	// things work and specific when they are slow or wrong.
+	res, err := codegen.Generate(codegen.Options{
+		Root:     proj.Root,
+		DryRun:   *check,
+		Progress: func(msg string) { u.detail("%s", msg) },
+	})
 	if err != nil {
 		return u.fail(err)
 	}
@@ -62,7 +70,29 @@ func reportGenerated(u *ui, res codegen.Result) {
 	for _, f := range res.Removed {
 		u.detail("- %s", f)
 	}
+	reportSQLC(u, res.SQLC)
 	reportDraft(u, res)
+}
+
+// reportSQLC says what happened to the read side.
+//
+// The fence runs whether or not sqlc is reachable, and that distinction has to
+// be visible: an author whose queries were checked but whose gen/db is missing
+// needs to know which half they have. A silent skip would look like a project
+// with no queries.
+func reportSQLC(u *ui, s codegen.SQLCStatus) {
+	if len(s.Queries) == 0 {
+		return
+	}
+	u.detail("checked %s", plural(len(s.Queries), "query file"))
+	if s.Ran {
+		u.detail("%s wrote gen/db", s.Command)
+		return
+	}
+	u.advise(advice{
+		Cause:  "the queries were checked, but sqlc did not run",
+		Action: s.Skipped,
+	})
 }
 
 // reportCheck renders the CI gate. Stale output is exit 1 — the checked
