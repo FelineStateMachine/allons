@@ -396,12 +396,7 @@ func (w *workspaceImpl) replay(ctx context.Context, tx *sql.Tx, p Projection) er
 	// is here rather than in the milestone that cuts the first epoch, because
 	// that is the milestone in which its absence would be a data-loss bug
 	// nobody was looking for (DESIGN.md §7.5, §12.1).
-	from := position{HLC: floor}
-	if floor > 0 {
-		// The floor is inclusive: an operation exactly at it survives.
-		from = position{HLC: floor - 1, Seq: ^uint64(0)}
-	}
-	return w.replayFrom(ctx, tx, op, p.Name(), from)
+	return w.replayFrom(ctx, tx, op, p.Name(), position{}, floor)
 }
 
 // replayFrom feeds operations strictly after `from`, in pages.
@@ -410,11 +405,11 @@ func (w *workspaceImpl) replay(ctx context.Context, tx *sql.Tx, p Projection) er
 // against the largest log anyone has, and reading a million envelopes into a
 // slice to hand them out one at a time is the shape that turns a rebuild into
 // an out-of-memory report.
-func (w *workspaceImpl) replayFrom(ctx context.Context, tx *sql.Tx, op OpProjection, name string, from position) error {
+func (w *workspaceImpl) replayFrom(ctx context.Context, tx *sql.Tx, op OpProjection, name string, from position, floor HLC) error {
 	const page = 512
 	last := from
 	for {
-		batch, err := w.readOps(ctx, tx, last, page)
+		batch, err := w.readOps(ctx, tx, last, floor, page)
 		if err != nil {
 			return err
 		}
@@ -454,7 +449,11 @@ func (w *workspaceImpl) catchUp(ctx context.Context, tx *sql.Tx, p Projection) e
 	if err != nil {
 		return err
 	}
-	return w.replayFrom(ctx, tx, op, p.Name(), pos)
+	floor, err := w.epochFloor(ctx, tx)
+	if err != nil {
+		return err
+	}
+	return w.replayFrom(ctx, tx, op, p.Name(), pos, floor)
 }
 
 // opRecord is one row of the log as a projection sees it: the header a reducer
@@ -466,15 +465,20 @@ type opRecord struct {
 	payload []byte
 }
 
-func (w *workspaceImpl) readOps(ctx context.Context, tx *sql.Tx, after position, limit int) ([]opRecord, error) {
+// readOps is one page of the log above `after` and at or above the epoch floor,
+// in the order the quarantine drain already uses — the only total one available,
+// since two replicas can read the same HLC and one replica can emit several
+// operations under a single reading.
+func (w *workspaceImpl) readOps(ctx context.Context, tx *sql.Tx, after position, floor HLC, limit int) ([]opRecord, error) {
 	rows, err := tx.QueryContext(ctx,
 		`SELECT op_id, replica_id, seq, hlc, schema_ver, epoch_id, kind, payload
 		   FROM ops
 		  WHERE workspace_id = ? AND applied = 1
+		    AND hlc >= ?
 		    AND (hlc, replica_id, seq) > (?, ?, ?)
 		  ORDER BY hlc, replica_id, seq
 		  LIMIT ?`,
-		w.id, int64(after.HLC), after.Replica, int64(after.Seq), limit)
+		w.id, int64(floor), int64(after.HLC), after.Replica, int64(after.Seq), limit)
 	if err != nil {
 		return nil, fmt.Errorf("local: read the operation log for replay: %w", err)
 	}

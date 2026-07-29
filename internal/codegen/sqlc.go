@@ -129,7 +129,12 @@ func runSQLC(root string, progress func(string)) SQLCStatus {
 	if name == "" {
 		return SQLCStatus{Skipped: why}
 	}
-	command := strings.TrimSpace(name + " " + strings.Join(args, " "))
+	// Reported as it would be typed, not as it was resolved: an absolute path to
+	// the Go toolchain tells a reader nothing they can act on.
+	command := "sqlc"
+	if len(args) > 0 {
+		command = "go " + strings.Join(args, " ")
+	}
 
 	// The first `go tool sqlc` compiles sqlc, which is long enough that silence
 	// reads as a hang and a developer reaches for Ctrl-C.
