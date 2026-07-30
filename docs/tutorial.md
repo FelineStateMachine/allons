@@ -8,10 +8,16 @@ down, and `docs/docs_test.go` re-runs the walkthrough so it cannot rot quietly.
 **What this tutorial does not do: sync anything.** `DESIGN.md` §18 says the
 tutorial is *"staged honestly against what exists"* — one local window now, two
 simulated replicas in a test later, two real windows syncing after that. This is
-the first stage. There is no second device in it, because there is no networking
-in this checkout yet: the iroh transport is ROADMAP 0.1-b and pairing is 0.1-e.
-Anyone who needs two devices talking should read `ROADMAP.md` rather than this
-file.
+the first stage.
+
+The reason is no longer that networking is missing. The transport is real, the sync
+engine negotiates and converges, and pairing by ticket works between two endpoints.
+What is missing is the wiring in between: `local.App` builds no transport and
+§3.1's `(*Workspace).Sync()` does not exist, so replication is reachable by
+constructing an engine directly and not by an application. `docs/deferred.md` has
+the entry, and it is the honest answer to "can I sync two devices with this yet" —
+no, and not for the reason you would guess. Gate B's LAN and NAT checks have also
+not run; `docs/gate-b.md` §5 is exact about which of the three checks passed.
 
 The v0.1.0 promise, stated plainly because it decides whether you should build
 on this: **the wire vocabulary is frozen; the Go API and the DB schema are
@@ -458,11 +464,11 @@ $ CGO_LDFLAGS="-framework UniformTypeIdentifiers" allons dev
 
 Two more honest notes about `dev` at this milestone:
 
-- It does **not** print a `ready · http://localhost:…` line. The port is
-  reserved, but at v0.0.x the asset server is in-process and nothing binds it;
-  the framework binds it from v0.1.0, when the inspector needs a real address.
-  The ready line only claims a URL once something actually accepts a
-  connection, which is the correct behaviour and does mean silence here.
+- The `ready · http://localhost:… · inspector /_allons/dev` line appears once the
+  application answers on the port, and not before: a dev build binds it on
+  `127.0.0.1` during startup and records the address for `allons inspect`. If the
+  link above fails, nothing binds and there is therefore no ready line — the
+  silence is the same silence, and it is the honest one.
 - `--replicas 3` — three windows with real endpoints, which is the whole point
   of the flag — needs the iroh transport (ROADMAP 0.1-b). In this checkout the
   flag is accepted and refused with the milestone that brings it, rather than
