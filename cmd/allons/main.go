@@ -17,9 +17,19 @@ import (
 	"strings"
 )
 
-// version is the CLI's own version. v0.0.x makes no compatibility promise of
-// any kind, which the string says out loud rather than implying.
-const version = "0.0.1"
+// version is this build's version, for the CLI and for the module a scaffold
+// pins (see frameworkVersion).
+//
+// The `-dev` suffix is doing work: v0.1.0 is not released — Gate B's LAN and NAT
+// checks have not run and 0.1-e is not done (ROADMAP) — and the one promise
+// v0.1.0 makes is that the wire vocabulary is frozen. A binary that answered
+// "0.1.0" would be claiming that promise on behalf of a release nobody has cut.
+// It said "0.0.1" through all of 0.0.2 to 0.0.4, which is the opposite mistake
+// and just as wrong.
+//
+// ROADMAP.md's compatibility ladder is the authority on what any version
+// promises; this string only says which build you are holding.
+const version = "0.1.0-dev"
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr, os.Stdin))

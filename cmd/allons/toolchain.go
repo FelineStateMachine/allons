@@ -18,10 +18,15 @@ import (
 // the scaffolded go.mod declares, so a project that builds here builds there.
 const minGo = "1.25"
 
-// frameworkVersion is the allons release a scaffolded go.mod requires. v0.0.x
-// is internal and makes no compatibility promise, which is why the scaffold
-// pins a version rather than tracking a branch.
-const frameworkVersion = "0.0.1"
+// frameworkVersion is the allons release a scaffolded go.mod requires.
+//
+// It is `version` and not a second constant holding the same fact. There were
+// two, both reading "0.0.1", and they would have drifted the moment one was
+// bumped — leaving `allons version` and the version a scaffold pins to disagree
+// about what this binary is, with nothing to catch it. The repository is one
+// module, so the CLI's version and the framework's version are the same number
+// by construction.
+const frameworkVersion = version
 
 // advice is one thing the developer should know but which must not stop the
 // command. Cause and Action are one sentence each, per DESIGN.md §14.6.
