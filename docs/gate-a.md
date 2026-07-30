@@ -309,3 +309,57 @@ turns over.
 
 Filed here rather than in `docs/deferred.md`: that file is for things that are
 wrong, and this is a default that is merely suboptimal.
+
+### 7.1 The split happened, and then the recommendation was withdrawn
+
+0.1-d split the two uses, which removed the first objection above:
+`wire.MaxOpsPerFrame` stays frozen at 256 and `sync.MaxApplyBatch` became 64 on
+the receiver's own transaction.
+
+**The recommendation to lower `Limits.MaxOpsPerBatch` is withdrawn.** It was
+measured against a workspace with no state projection, and every real application
+has one. `BenchmarkGateAProjectionsByBatch` measures both sizes with the read
+model on:
+
+| backlog | batch | projection cost | overall |
+|---:|---:|---:|---:|
+| 10,000 | 256 | 42.1 µs/op | 4,895 ops/s |
+| 10,000 | 64 | 104.4 µs/op | 3,694 ops/s |
+| 20,000 | 256 | 72.1 µs/op | 4,103 ops/s |
+| 20,000 | 64 | 194.7 µs/op | 2,652 ops/s |
+| 40,000 | 256 | 120.2 µs/op | 3,213 ops/s |
+| 40,000 | 64 | **469.5 µs/op** | **1,512 ops/s** |
+
+The mechanism is not in doubt, because the per-*batch* projection cost is the same
+at both sizes: at 40,000 operations it is 18.78 s over 625 batches (30.0 ms) at
+64, and 4.81 s over 156 batches (30.8 ms) at 256. A state projection with no
+changed-set recomputes once per transaction and its cost is a function of table
+size, not batch size (§4.4, and the quadratic entry in `docs/deferred.md`). So
+quartering the batch does not make each recompute cheaper. It buys four times as
+many of them.
+
+This leaves a real trade on the receiver's path rather than a clear answer, which
+is why 0.1-d's `MaxApplyBatch = 64` is **left alone** rather than reverted:
+
+- 64 holds the write lock for a shorter *single* stall — about 45 ms per batch
+  against about 100 ms — which is what §19.1 cares about for a keystroke landing
+  during a catch-up.
+- 256 finishes the catch-up in half the wall-clock time: 12.4 s against 26.5 s at
+  40,000 operations, so it holds the lock far less in total.
+
+Both are defensible and neither is right. The trade only exists because remote
+apply recomputes everything, and it disappears entirely when the `Reducer`
+contract change lands — at which point 64 wins on every axis and this
+recommendation should be reinstated for both constants.
+
+`Limits.MaxOpsPerBatch` therefore stays at 256. Lowering it would impose the 4x
+projection penalty on direct `ApplyBatch` callers, who are not the ones with a
+keystroke waiting.
+
+**Caveat on these numbers.** The projection ratios are within-run comparisons
+taken under identical conditions and are solid. The absolute throughputs are not
+directly comparable to §4.1's: this run used a smaller backlog and shared the
+machine with other work, and its no-projection baselines came out about equal at
+64 and 256 rather than reproducing §4.1's 16% advantage for 64. That difference is
+unexplained and is a reason to re-measure §4.1 on a quiet machine before
+reinstating anything, not a reason to trust either figure over the other.

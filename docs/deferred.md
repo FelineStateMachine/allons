@@ -148,6 +148,30 @@ together. Whoever fixes the `Reducer` contract should re-run
 `BenchmarkGateAProjections` at both batch sizes, because the interaction is now
 part of the answer.
 
+**Measured, at review.** `BenchmarkGateAProjectionsByBatch` now does exactly that,
+and 0.1-d's estimate was right to within the noise — 3.9x, not 4x:
+
+| backlog | batch=256 | batch=64 | ratio |
+|---:|---:|---:|---:|
+| 10,000 | 42.1 µs/op | 104.4 µs/op | 2.5x |
+| 20,000 | 72.1 µs/op | 194.7 µs/op | 2.7x |
+| 40,000 | 120.2 µs/op | 469.5 µs/op | **3.9x** |
+
+End to end at 40,000 operations, a catch-up with the read model on takes 12.4 s at
+256 and 26.5 s at 64.
+
+The mechanism is now pinned down rather than inferred: per-*batch* projection cost
+is 30.0 ms at batch=64 and 30.8 ms at batch=256. It is the same fixed cost either
+way, so a smaller batch does not make a recompute cheaper — it buys more of them.
+That is worth stating plainly because it is the reason no batch size can fix this:
+the cost is per transaction and the only lever that touches it is the changed-set.
+
+The apply batch is left at 64. See `docs/gate-a.md` §7.1 for why the trade is
+genuinely balanced on the receiver's path — shorter individual stalls against half
+the total wall clock — and why `Limits.MaxOpsPerBatch` stays at 256 regardless.
+Both revert to the measured optimum once this entry is closed, which is one more
+reason it needs an owner.
+
 ---
 
 ## A persistent peer block does not survive a restart
@@ -230,3 +254,175 @@ Harmless at 0.1.0 because quarantine only fills from a *newer* peer's operations
 by how much a design partner authors in that window, not by anything an attacker
 chooses. It stops being harmless as soon as an unauthorized peer can make us store
 something, which is 0.2.0's territory exactly.
+
+---
+
+## An item whose milestone has already shipped
+
+**Found at** 0.1.0, merging five milestone reports into this file.
+
+Six of the entries below arrived assigned to 0.1-b, 0.1-c, 0.1-d or 0.1-f, all of
+which are now done. An agent finishing milestone N naturally files what it found
+against milestone N+1, and by the time anyone merges the reports, N+1 has often
+shipped too.
+
+The failure mode is specific and worth naming once, here, rather than rediscovering
+it: **a deferral assigned to a completed milestone is invisible.** Nobody will open
+this file looking for work that belonged to something already released, so the item
+does not get skipped — it stops being read at all.
+
+So every entry below names a milestone that is genuinely still ahead, and where
+that meant moving an item, the original assignment is recorded beside the new one.
+Reassignment is not a bookkeeping detail; it is the difference between a deferral
+and a loss.
+
+---
+
+## The generated iroh bindings carry local patches
+
+**Found at** 0.1-b.
+**Must be resolved by** 0.2.0 at the latest, and re-verified at *every* move of the
+iroh-ffi pin — including one made for an unrelated reason.
+
+`uniffi-bindgen-go` has three defects, described in `docs/gate-b.md` §4.3. One is
+fatal: `HashMap<Vec<u8>,T>` generates `map[[]byte]T`, which is not valid Go, in 21
+places. `internal/irohbuild` patches two mechanically and works the third around in
+`detail()`.
+
+The patches assert their own occurrence counts, so an upstream shape change fails
+loudly instead of silently patching nothing. That is the only reason this is a
+deferral rather than a hazard.
+
+ROADMAP's second fallback — fix it upstream — is the right resolution, and
+`docs/gate-b.md` §5 says so rather than treating the local patch as the answer. The
+generator is third-party and pinned to iroh's uniffi minor, so this cost recurs on
+every upgrade until then.
+
+---
+
+## Only darwin/arm64 has a native transport
+
+**Found at** 0.1-b.
+**Must be resolved by** 0.6.0, and gated by Gate D. Was implicitly 0.1-c's, which
+built the module machinery but could not build archives for platforms this machine
+is not.
+
+§15.1 names four platforms. One has an archive, a derived link line, and a passing
+loopback dial. The other three have none of those.
+
+They must not be guessed at. `docs/gate-b.md` §4.2 is the reason: §15.1's *own*
+documented link line for darwin/arm64 was wrong, and wrong in the way that links
+cleanly and panics at runtime, because a missing framework only surfaces when an
+Objective-C class lookup fails. A hand-written link line for a platform nobody has
+linked on is the same mistake with less evidence.
+
+Related and smaller, both from 0.1-b and 0.1-c:
+
+- **`MACOSX_DEPLOYMENT_TARGET` is unpinned for the Rust build**, so every link
+  warns that objects were built for a newer macOS than they are linked against.
+  Harmless here; a Gate D question, and §15.3 already requires it pinned for
+  `allons build`.
+- **`allons doctor`'s loopback check needs `-tags iroh`.** A default-built CLI
+  links no transport, so the check reports `unavailable` with the build command as
+  its action — correct behaviour, and it stops being necessary when the
+  per-platform module becomes an ordinary dependency.
+
+---
+
+## Per-platform modules are specified and tested, but not published
+
+**Found at** 0.1-c.
+**Must be resolved by** Gate D, before 0.6.0.
+
+The module naming, the release matrix, the archive layout, and checksum
+verification all exist, and `allons doctor` checks them. The archive itself is
+reproduced from a pinned tag rather than committed (see `.gitignore`), and lives
+behind the `iroh` build tag.
+
+Until CI publishes `allons-irohffi-<platform>`, `go install` cannot produce a
+networked binary and §15.3's distribution table is aspirational. Harmless now:
+there are no external users, and the build tag keeps the default build green on a
+machine that has never seen cargo.
+
+---
+
+## `allons doctor` runs `quick_check`, never `integrity_check`
+
+**Found at** 0.1-c.
+**Must be resolved by** 0.6.0 (Operability), which owns `doctor --rebuild`.
+
+§16.3 wants the full check available "weekly or on demand" and there is no flag
+that asks for it, so the index-level corruption `quick_check` skips is currently
+invisible.
+
+Harmless while nothing compacts and every database is disposable dev data. It stops
+being harmless the moment a real workspace is worth rebuilding, which is the same
+release that adds the rebuild.
+
+---
+
+## The inspector cannot show durations, or pre-coalescing queue depth
+
+**Found at** 0.1-f, building the panels.
+**Must be resolved by** 0.6.0 for the durations, 0.2.0 for the queue depth. Both
+were filed against 0.1-f itself, which is what shipped the panels that need them.
+
+§14.5 asks for commit duration and for how long each reducer and projection took.
+The panel reports whole-request duration and labels it as such, because there is no
+timing hook in `commit` or `applyProjections`. It is the same instrumentation
+§14.3's commit span needs, which is why it waits for the release that adds tracing
+rather than growing a private stopwatch now.
+
+§14.5 also asks for pending change events *before* coalescing. The panel shows the
+post-coalescing count. The window exists inside `events.Bus` and has no reader; the
+fix is a `Bus.Pending()` diagnostic accessor.
+
+Both are honest gaps in a debugging surface, which is a category worth separating
+from a wrong answer: the panel does not claim a number it does not have.
+
+---
+
+## `diag.WorkspaceStatus` is not fed from the log
+
+**Found at** 0.1-f.
+**Must be resolved by** 0.2.0. Was filed against 0.1-d, which shipped without it.
+
+`State` is always `active`, and `QuarantinedOps`, `Conflicts`, `Peers` and `Epoch`
+stay zero. The inspector does not rely on them — it reads the log directly — and
+raises a `StateNote` when the two disagree, which is tested.
+
+That mitigation is also the hazard: anything else that trusts `WorkspaceStatus`
+gets zeros and no warning. The struct reads like a summary and is currently a
+placeholder.
+
+---
+
+## `allons dev --replicas N` has no fault-injection panel
+
+**Found at** 0.1-f, and explicitly outside its ROADMAP row.
+**Must be resolved by** 0.2.0, alongside the peers-panel controls that the strike
+system's "cleared by user action" already refers to.
+
+§14.5's last paragraph asks for a panel that injects the faults `localtest` can
+already produce — latency, loss, partition, corruption — against a multi-replica
+dev session. `localtest` has the faults and 0.1-d's tests drive them; what is
+missing is the multi-replica orchestration and the panel.
+
+Also unimplemented and smaller: the Cmd-Shift-I shortcut that opens the inspector,
+which needs the bridge JS.
+
+---
+
+## `EXPLAIN QUERY PLAN` index advice does not exist
+
+**Found at** 0.1-g, writing the query documentation.
+**Must be resolved by** 0.6.0, or sooner if a design partner's workspace grows
+first.
+
+§5.1 promises that a dev build logs the scan and the index that would fix it.
+`local/query.go` has a comment where the mechanism should be.
+
+Harmless while every dataset is small. It becomes a Gate A concern rather than a
+convenience the moment one is not, because a missing index on a composed query is
+silent and slow rather than wrong — the failure mode nothing reports and everybody
+feels.

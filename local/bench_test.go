@@ -760,3 +760,48 @@ func TestGateAHarnessRuns(t *testing.T) {
 		r.Ops, r.Elapsed.Round(time.Millisecond), r.opsPerSec(),
 		bytes(r.DBBytes), bytes(r.WALBytes))
 }
+
+// Does lowering the apply batch make the read model worse, and by how much?
+//
+// docs/gate-a.md §7 recommends Limits.MaxOpsPerBatch 256 → 64, measured as both
+// 16% faster and holding the write lock a quarter as long. 0.1-d split the wire
+// cap from the apply batch, which removed the reason §7 gave for not acting on
+// it — and then raised a competing concern: a state projection with no changed-set
+// recomputes once per transaction, so quartering the batch quadruples how often
+// it recomputes per operation.
+//
+// Both effects are real and they pull opposite ways, so the question is which one
+// dominates at a given backlog. That is a measurement, not an argument, and this
+// is it. Run:
+//
+//	go test ./local/ -run '^$' -bench 'GateAProjectionsByBatch' -benchtime=1x
+func BenchmarkGateAProjectionsByBatch(b *testing.B) {
+	for _, ops := range []int{10_000, 20_000, 40_000} {
+		for _, batch := range []int{64, 256} {
+			b.Run(fmt.Sprintf("ops=%d/batch=%d", ops, batch), func(b *testing.B) {
+				for i := 0; i < b.N; i++ {
+					b.StopTimer()
+					off, offDir := openGateWorkspace(b, batch, false)
+					on, onDir := openGateWorkspace(b, batch, true)
+					b.StartTimer()
+
+					bare := catchUp(b, off, offDir, newWorkload(off, newPeer(b)), ops)
+					full := catchUp(b, on, onDir, newWorkload(on, newPeer(b)), ops)
+
+					b.StopTimer()
+					b.ReportMetric(full.opsPerSec(), "ops/s")
+					b.ReportMetric(perOpMicros(full.Elapsed-bare.Elapsed, ops), "proj-µs/op")
+					b.ReportMetric(0, "ns/op")
+					b.Logf("ops=%d batch=%d: bare %s (%.0f ops/s), with projections %s (%.0f ops/s) — "+
+						"read model costs %.1f µs/op, %.2fx",
+						ops, batch,
+						bare.Elapsed.Round(time.Millisecond), bare.opsPerSec(),
+						full.Elapsed.Round(time.Millisecond), full.opsPerSec(),
+						perOpMicros(full.Elapsed-bare.Elapsed, ops),
+						float64(full.Elapsed)/float64(bare.Elapsed))
+					b.StartTimer()
+				}
+			})
+		}
+	}
+}
