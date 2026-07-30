@@ -1,0 +1,11 @@
+{
+  "iroh_ffi_tag": "v1.1.0",
+  "uniffi_bindgen_go_tag": "v0.7.1+v0.31.0",
+  "platform": "darwin_arm64",
+  "sha256": {
+    "bindings.go": "695d5d328a5670d4566ac88670909eda294780b73cc4371a31c3fbb4a4ef3592",
+    "cgo_darwin_arm64.go": "334c7d0fee1c07503d32d295c6c46f3c69f312a6c2c6ffdf559cba5dec274423",
+    "iroh_ffi.h": "29d887b5050a7aeb9cff6a986a018f03624f2f502285070cff407942ceee5b43",
+    "lib/darwin_arm64/libiroh_ffi.a": "ff39cf0745d5b8cf1b61be7784d64ba35dfe790e6982b59bd241ffcf76287145"
+  }
+}

@@ -17,3 +17,18 @@
 /bin/
 
 .DS_Store
+
+# The iroh-ffi static archive is reproduced, not committed.
+#
+# DESIGN.md §15.1 calls the bindings "vendored", and the generated Go and the C
+# header below it are — they are source, they are reviewable in a diff, and the
+# build needs them. The 26 MiB archive is different: git never forgets a binary,
+# and this one is an interim measure that §15.2's per-platform modules remove
+# entirely once CI publishes them.
+#
+# What replaces it is stronger than a committed blob anyway: `internal/irohbuild`
+# rebuilds it byte-for-byte from a pinned iroh-ffi tag, `checksums.json` and
+# `version.txt` are committed so the expected digests are under review, and
+# `allons doctor` verifies the archive against them and reports the native
+# transport as unavailable — with the command to build it — when it is absent.
+internal/irohffi/lib/
