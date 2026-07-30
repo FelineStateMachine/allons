@@ -175,10 +175,19 @@ disagreement worth trusting rather than dismissing as a different machine:
 So the pager-spill mechanism the WAL column describes is real and is *not* what
 sets throughput here.
 
-**The write-lock half of the claim stands.** It was not re-measured directly, but
+~~**The write-lock half of the claim stands.** It was not re-measured directly, but
 it follows from these numbers: 64 operations at 3,912 ops/s is **16.4 ms** of lock
 hold per batch, and 256 at 4,001 ops/s is **64 ms**. That is the quarter §4.1
-claimed, and T2's 100 ms ceiling is met at both sizes.
+claimed, and T2's 100 ms ceiling is met at both sizes.~~
+
+> **Withdrawn by §7.5, which measured it instead of deriving it.** The measured
+> waits are 30.9 ms and 96.7 ms at the median and 62.4 ms and 144.8 ms at the
+> maximum — the derivation is low by about half at p50 and by two to four times at
+> the tail. A 256-operation batch exceeds 100 ms **41.8%** of the time with no
+> projection at all, so T2 is not met at both sizes; it is met at `batch=64` only,
+> and only with projections off. The sentence "it was not re-measured directly,
+> but it follows from these numbers" is the whole error: it does not follow, and
+> the way to find that out was to build the second writer this document never had.
 
 **T1 is met at both sizes** — 3,900+ ops/s against a 1,667 ops/s threshold — so
 nothing about Gate A's verdict changes. What changes is §7: its recommendation
@@ -292,10 +301,18 @@ Storage is not what will make DESIGN.md §18 phase 4's cold join fail. **No
 storage redesign is required, and every milestone after 0.0.4 may go on
 assuming the current design.**
 
-T2's write-lock clause holds at every batch size measured, though not with equal
+~~T2's write-lock clause holds at every batch size measured, though not with equal
 room: 70 ms per batch at 256 against the 100 ms budget, and 15 ms at 64. A local
 commit queued behind a catch-up batch returns inside the window that reads as
-instant either way, but the margin at 64 is the one worth having.
+instant either way, but the margin at 64 is the one worth having.~~
+
+> **Withdrawn by §7.5.** Measured rather than derived, a local commit queued
+> behind a catch-up batch waits 96.7 ms at the median and 144.8 ms at worst at
+> `batch=256` with projections off, and 198.7 ms at the median at the shipping
+> default with projections on. T2 holds at `batch=64` with no projection and
+> nowhere else. This paragraph is the claim §7.5 exists to correct, and it is left
+> in place because the storage verdict above it still stands and the two should
+> not be confused.
 
 **Read model: FAIL, and it blocks phase 4 rather than this milestone.** A
 `StateProjection` maintained across a remote catch-up is quadratic in backlog
@@ -709,3 +726,94 @@ that produced §4.1a's "16.4 ms / 64 ms, T2 met at both sizes" produces 116 ms a
 stated quantity directly. Its numbers are not in this document yet, because the
 machine was not idle when it was written, and putting a smoke test in a gate
 document is how §4.1's 16% got here.
+
+### 7.5 T2 measured as stated, and it fails
+
+§7.4 ends by saying every T2 figure in this document is elapsed time divided by
+batch count, and that `local/bench_t2_test.go` measures the stated quantity
+instead. It has now been run. **T2 does not hold, including in a configuration
+this document has twice recorded as passing it.**
+
+The benchmark runs a real catch-up in one goroutine while a second issues single
+local commits against the same workspace and times each one from the caller's
+side. Arrivals are jittered from the previous commit's return rather than driven
+by a ticker: a ticker pending during a long commit fires the instant the writer
+releases, which is the one moment the queue is provably empty, and it produced a
+bimodal p50 of 400 µs before it was found and removed.
+
+`-bench 'GateAT2CommitLatency' -benchtime=1x -count=1 -gate.ops=1000000 -v`.
+Machine as §2, load average 2.8–4.5.
+
+| batch | projections | p50 | p90 | p99 | max | over 100 ms | samples |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 64 | off | 30.9 ms | 39.9 | 44.6 | 62.4 | **0.0%** | 4,989 |
+| 256 | off | **96.7 ms** | 116.6 | 130.0 | 144.8 | **41.8%** | 2,388 |
+| 64 | on | **198.7 ms** | 364.3 | 419.0 | 451.0 | **73.8%** | 8,071 |
+| 256 | on | **274.7 ms** | 475.8 | 522.2 | 540.9 | **80.3%** | 2,400 |
+
+**T2 is met in exactly one configuration: `batch=64` with no state projection.**
+Every application this framework is for has one, so the configuration that meets
+T2 is not a configuration anybody runs. At the shipping default — `batch=64`,
+projections on — the median local commit waits **198.7 ms** against a 100 ms
+ceiling, and 74% of commits exceed it.
+
+**§4.1a's derivation understates the wait, and the tail worst.** It computed 16.4
+ms and 64 ms per batch from throughput and concluded "T2's 100 ms ceiling is met
+at both sizes":
+
+| batch (projections off) | §4.1a derived | measured p50 | measured max |
+|---:|---:|---:|---:|
+| 64 | 16.4 ms | 30.9 ms (1.9x) | 62.4 ms (3.8x) |
+| 256 | 64.0 ms | 96.7 ms (1.5x) | 144.8 ms (2.3x) |
+
+So the derived figure is not a conservative estimate of the same quantity; it is
+a different quantity, low by about half at the median and by two to four times at
+the tail. **§4.1a's T2 conclusion is withdrawn, and §5's "T2's write-lock clause
+holds at every batch size measured" is withdrawn with it.** A 256-operation batch
+holds the writer past 100 ms 42% of the time with no projection at all.
+
+**The wait is consistently 1.5–1.9x a whole batch**, where a commit arriving
+uniformly within a batch would predict about half of one:
+
+| configuration | one batch | measured p50 | ratio |
+|---|---:|---:|---:|
+| 64 / off | 16.4 ms | 30.9 ms | 1.88x |
+| 256 / off | 64.0 ms | 96.7 ms | 1.51x |
+| 64 / on | 116.5 ms | 198.7 ms | 1.71x |
+| 256 / on | 177.4 ms | 274.7 ms | 1.55x |
+
+That ratio holds with projections on and off and at both batch sizes, so it is a
+property of the queue rather than of the work. The suspected mechanism is that
+`sync.Mutex` barges: the catch-up loop releases `store`'s writer mutex and
+immediately reacquires it for the next batch, and the queued local commit only
+wins once it has waited long enough for the mutex to switch to starvation-mode
+handoff — by which point it has lost at least one extra batch. **That is
+inference from the regularity plus a reading of `local/store`, and it is not
+confirmed.** Confirming it is worth doing before any fix, because if it is right
+then the fix is a fair queue at the seam and *not* a smaller batch.
+
+#### What this does to the batch-size question
+
+§7.4 left `sync.MaxApplyBatch` open pending this measurement. It is still a
+trade, but both sides are now measured on the axis each cares about, at a
+million operations, with projections on:
+
+| | `batch=64` | `batch=256` |
+|---|---:|---:|
+| catch-up wall clock | 30m20s | **11m33s** |
+| local commit, p50 | **198.7 ms** | 274.7 ms |
+| local commit, max | **451 ms** | 540.9 ms |
+
+64 is 1.4x better on latency; 256 is 2.6x better on throughput. Neither meets
+T2, and neither meets T1 — so this is not a choice between a passing
+configuration and a failing one, it is a choice between two failing ones, and it
+should not be made until the read model's growth (§7.4) is fixed. Both numbers
+move when that lands, and the ratio may invert again: it has already inverted
+twice in this document.
+
+**Recorded, because it is the third time this section has been wrong about this
+constant.** §7 recommended 64 on a 16% throughput advantage that §4.1a withdrew.
+§7.3 kept 64 on a "~2.8x shorter write-lock hold" that this section measures at
+1.4x with projections on. The pattern is that every one of those figures was
+derived rather than measured, and each time the derivation was optimistic in the
+direction the author already preferred.
