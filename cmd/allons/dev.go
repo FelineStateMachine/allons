@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/FelineStateMachine/allons/internal/codegen"
+	"github.com/FelineStateMachine/allons/local/devserve"
 	"github.com/fsnotify/fsnotify"
 )
 
@@ -52,11 +53,16 @@ const debounce = 150 * time.Millisecond
 // uses (DESIGN.md §6.4, §17.1).
 const devDataEnv = "ALLONS_DATA_DIR"
 
-// devPortEnv names the localhost port reserved for this replica. The framework
-// binds it from v0.1.0, when the inspector needs a real address; until then the
-// asset server is in-process and nothing answers, which is why the ready line
-// only claims a URL once the port actually accepts a connection (DESIGN.md §17).
-const devPortEnv = "ALLONS_DEV_PORT"
+// devPortEnv names the localhost port reserved for this replica. A dev build
+// binds it on 127.0.0.1 and records the address in <data-dir>/inspector.url, so
+// the inspector is reachable from a browser, from `curl`, and from `allons
+// inspect` (DESIGN.md §14.5, §17; local/devserve).
+//
+// The constant is the same one the binding side declares, rather than a second
+// spelling of the string: two halves agreeing about a variable neither reads is a
+// failure that looks exactly like a port nobody bound, which is the bug this
+// replaced.
+const devPortEnv = devserve.PortEnv
 
 func cmdDev(e *env, args []string) int {
 	c := newFlags(e, "dev")
@@ -138,6 +144,18 @@ func (s *devSession) run(ctx context.Context) int {
 		return s.u.fail(fmt.Errorf("cannot create the dev data directory %s: %w", s.tgt.DataDir, err))
 	}
 	s.port = reservePort()
+	if s.port == 0 {
+		// The application still binds an ephemeral port and records it, so the
+		// inspector is reachable — but this session cannot promise which port, so
+		// it prints no ready line and says where the address will be instead.
+		s.u.advise(advice{
+			Cause: "could not reserve a localhost port for this replica, so `dev` cannot " +
+				"print the URL",
+			Action: "The application binds a free port anyway and records it in " +
+				s.proj.rel(filepath.Join(s.tgt.DataDir, devserve.EndpointFile)) +
+				"; `allons inspect` reads it from there.",
+		})
+	}
 
 	// The first regeneration is a hard gate: there is no previously running
 	// application to keep alive, so a broken schema means there is nothing to
@@ -345,6 +363,17 @@ func (s *devSession) kill() {
 
 // announceReady prints the §17.2 ready line, discarding a probe that belongs
 // to a process this session has already replaced.
+//
+//	ready · http://localhost:34117 · 1 replica (alice) · inspector /_allons/dev
+//
+// The URL is `localhost` rather than the `127.0.0.1` the framework bound and
+// recorded, because §17.2 spells it that way and it is the form a developer
+// clicks. The two name the same socket: the framework binds the loopback address
+// literally so that nothing depends on a resolver's opinion (local/devserve),
+// and every client resolving `localhost` reaches it.
+//
+// It prints only after something accepts a connection on the port, which is what
+// makes it a claim rather than a hope — see waitForPort.
 func (s *devSession) announceReady(gen int) {
 	s.mu.Lock()
 	current := s.generation
@@ -353,14 +382,38 @@ func (s *devSession) announceReady(gen int) {
 		return
 	}
 	url := fmt.Sprintf("http://localhost:%d", s.port)
+	// The names in parentheses are §17.2's own form — "3 replicas (alice bob
+	// carol)" — and they are the values `--replica` takes on every other command
+	// (§17.1), so the ready line teaches the flag.
+	who := plural(s.replicas, "replica")
+	if names := s.replicaNames(); len(names) > 0 {
+		who += " (" + strings.Join(names, " ") + ")"
+	}
 	s.u.note("ready",
-		map[string]any{"url": url, "replicas": s.replicas, "inspector": "/_allons/dev", "replica": s.tgt.Replica},
-		"ready", url, plural(s.replicas, "replica"), "inspector /_allons/dev")
+		map[string]any{"url": url, "replicas": s.replicas, "inspector": inspectorRoute,
+			"replica": s.tgt.Replica, "replica_names": s.replicaNames()},
+		"ready", url, who, "inspector "+inspectorRoute)
 }
 
-// reservePort finds a free localhost port by binding and immediately
-// releasing one. The race with another process claiming it in between is
-// tolerable for a dev session and cheaper than a registry of chosen ports.
+// replicaNames lists the replicas this session is running, in the order they were
+// named. At v0.1.0 that is one — `--replicas N` is refused above — so the list is
+// the resolved target's own name rather than a guess about what N would be called.
+func (s *devSession) replicaNames() []string {
+	if s.tgt.Replica == "" {
+		return nil
+	}
+	return []string{s.tgt.Replica}
+}
+
+// reservePort finds a free localhost port by binding and immediately releasing
+// one. The race with another process claiming it in between is tolerable for a
+// dev session and cheaper than a registry of chosen ports — and it is no longer
+// silent: the framework refuses to start on a port it cannot bind, naming the
+// port and the fix (local/devserve), so a lost race reads as one line rather than
+// as an inspector that mysteriously answers for somebody else.
+//
+// It is reserved once per session and reused across restarts, so a reload does
+// not move the address a browser tab and `inspector.url` both hold.
 func reservePort() int {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -371,8 +424,14 @@ func reservePort() int {
 }
 
 // waitForPort reports whether anything accepts a connection on port before the
-// context ends. It returns false rather than blocking forever, because at
-// v0.0.1 the asset server is in-process and nothing binds the port at all.
+// context ends.
+//
+// A dev build binds it during local.App.Start (local/devserver_dev.go), so this
+// normally succeeds within a compile-and-launch. It returns false rather than
+// blocking forever because the application may legitimately never get there: a
+// link failure, a refused bind, or a build that was compiled without the `dev`
+// tag all end here, and in each case the honest output is the child's own
+// diagnostic on stderr and no ready line — never a URL for a port nobody owns.
 func waitForPort(ctx context.Context, port int) bool {
 	if port == 0 {
 		return false

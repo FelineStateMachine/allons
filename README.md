@@ -44,6 +44,7 @@ advertised. The Go API and the DB schema are explicitly unstable.
 | `local/transport` | the network seam as an interface; `local/transport/iroh` implements it over iroh-ffi behind the `iroh` tag |
 | `local/pairing` | the pairing offer: a workspace, a ticket, an expiry, and an explicit account of what it does not protect |
 | `local/inspector` | the §14.5 panels, compiled out of release builds entirely |
+| `local/devserve` | the dev build's loopback port for those panels, recorded for `allons inspect`; compiled out of release builds entirely |
 | `internal/packaging` | the per-platform module scheme, checksum verification, and `doctor`'s loopback dial |
 | `local/events` | the coalescing change bus |
 | `local/diag` | the five status states, kept distinct |

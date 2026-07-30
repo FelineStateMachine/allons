@@ -39,8 +39,12 @@ func (a *appImpl) buildHandler() http.Handler {
 	// know about the other. In a release build newDevKit is a struct with no
 	// members, mount installs a handler that says the inspector was compiled out,
 	// and trace is the identity wrapper — see inspector_release.go.
-	dev := a.newDevKit()
-	dev.mount(mux)
+	//
+	// It is kept on the appImpl because the same kit owns the localhost listener
+	// App.Start binds and App.Close closes (devserver_dev.go): the mount and the
+	// port are one thing, and a release build has neither.
+	a.dev = a.newDevKit()
+	a.dev.mount(mux)
 
 	if a.cfg.Assets != nil {
 		if sub, err := fs.Sub(a.cfg.Assets, "assets"); err == nil {
@@ -60,7 +64,7 @@ func (a *appImpl) buildHandler() http.Handler {
 		// on the id that middleware sets — and outside everything else, so a
 		// panic or a refused write is still a recorded request rather than a gap
 		// in the record. It is the identity wrapper in a release build.
-		dev.trace,
+		a.dev.trace,
 		recoverMW(a.log),
 		slogRequestMW(a.log),
 		a.readOnlyGuard,

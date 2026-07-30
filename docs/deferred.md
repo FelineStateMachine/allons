@@ -408,6 +408,13 @@ already produce — latency, loss, partition, corruption — against a multi-rep
 dev session. `localtest` has the faults and 0.1-d's tests drive them; what is
 missing is the multi-replica orchestration and the panel.
 
+The per-replica half of that orchestration is now in place: each replica binds its
+own loopback port and records it under its own data directory, so N replicas are
+individually reachable and cannot collide (`local/devserve`, tested with two at
+once). What `dev` still does is refuse `--replicas N` for N ≠ 1 and run one
+window, so the ready line names one replica rather than §17.2's `3 replicas (alice
+bob carol)`.
+
 Also unimplemented and smaller: the Cmd-Shift-I shortcut that opens the inspector,
 which needs the bridge JS.
 

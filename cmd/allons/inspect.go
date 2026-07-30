@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/FelineStateMachine/allons/local/devserve"
 	"github.com/FelineStateMachine/allons/local/diag"
 	"github.com/FelineStateMachine/allons/local/inspector"
 )
@@ -74,14 +75,15 @@ const inspectorRoute = "/_allons/dev"
 // (DESIGN.md §17.1). It also means the four targeting flags select the address,
 // so they are load-bearing here rather than decorative.
 //
-// **Nothing writes it yet.** No build binds a localhost port: `allons dev`
-// reserves one and passes ALLONS_DEV_PORT, and the asset server is in-process,
-// so nothing listens (cmd/allons/dev.go, docs/tutorial.md §10). Until the
-// framework binds that port, `--url` is how a replica serving its own
-// `App.Handler()` is reached, and every path below that reports "not running" is
-// reporting the truth rather than failing to look hard enough. See
-// docs/deferred.md.
-const endpointFile = "inspector.url"
+// **A dev build writes it and removes it.** local/devserve binds the port
+// `allons dev` reserved — 127.0.0.1 only — records the address here at
+// App.Start, and unlinks it at App.Close. So the two failures below say different
+// things and both are true: a *missing* file means no dev replica is running
+// here, and a file whose address nothing answers means the process that wrote it
+// died. The name is the writing side's constant rather than a second spelling of
+// the same string, because a reader and a writer that agree about nothing is
+// precisely the bug this file's earlier revision documented.
+const endpointFile = devserve.EndpointFile
 
 // inspectTimeout bounds one panel fetch. The inspector reads a local SQLite file
 // over loopback, so a request that has not answered by now is a hung process, and
@@ -203,9 +205,10 @@ type replica struct {
 	client *http.Client
 }
 
-// resolveReplica answers "which replica, at which address" — the §17.1 question
-// plus the one thing §17.1 does not cover, because at v0.1.0 no replica is
-// reachable by a name alone.
+// resolveReplica answers "which replica, at which address" — the §17.1 question,
+// plus the one thing §17.1 does not cover: an address. §17.1's four answers
+// resolve a data directory, and the address comes from the file the running
+// replica recorded inside it, so `--replica bob` is enough.
 //
 // `--url` short-circuits the whole of §17.1 deliberately: a replica reached over
 // an SSH tunnel or from a CI job has no project, no manifest, and no data

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"runtime/debug"
 
+	"github.com/FelineStateMachine/allons/local/devserve"
 	"github.com/FelineStateMachine/allons/local/inspector"
 )
 
@@ -41,12 +42,17 @@ import (
 // than against this file.
 
 // devKit is what buildHandler needs from the inspector: the routes and one
-// middleware. It is a type rather than a field on appImpl so that the release
+// middleware. It is a type rather than fields on appImpl so that the release
 // build is a struct with no members and no behaviour, and neither build needs a
 // conditional anywhere else.
 type devKit struct {
 	rec     *inspector.Recorder
 	handler http.Handler
+
+	// srv is the localhost listener, bound by App.Start and closed by App.Close
+	// (devserver_dev.go). It is here rather than on appImpl because appImpl is
+	// compiled into both builds and this field exists in only one of them.
+	srv *devserve.Server
 }
 
 func (a *appImpl) newDevKit() devKit {

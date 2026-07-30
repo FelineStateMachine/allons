@@ -30,6 +30,13 @@ type appImpl struct {
 
 	index *workspaceIndex
 
+	// dev is the developer inspector's mount and, in a dev build, the localhost
+	// port it is served on (DESIGN.md §14.5). Its type is declared per build:
+	// inspector_dev.go and devserver_dev.go give it a recorder and a listener,
+	// inspector_release.go and devserver_release.go give it no members and no
+	// behaviour, so nothing outside those four files needs a conditional.
+	dev devKit
+
 	// reducers is the generated registry, built once from the schema. Nothing
 	// mutates it after Open, so it needs no lock.
 	reducers Reducers
@@ -214,6 +221,20 @@ func (a *appImpl) start(ctx context.Context) error {
 	// is also where an outbox left mid-flight by a crash is recovered.
 	a.startEffects()
 
+	// Last, and only in a dev build: the localhost port the inspector is reached
+	// on (DESIGN.md §14.5, §17). Binding after the dispatchers are up means the
+	// first request the port answers sees a fully started application rather than
+	// half of one.
+	//
+	// A bind failure fails Start. The alternative is worse in both directions: a
+	// port that `allons dev` reserved and something else holds would make the
+	// ready line advertise an address this process does not own, and `allons
+	// inspect` would then report on whatever does own it. It is a no-op with no
+	// error path in a release build (devserver_release.go).
+	if err := a.dev.listen(a); err != nil {
+		return err
+	}
+
 	a.log.Info("started", slog.String("data_dir", a.dataDir))
 	return nil
 }
@@ -237,14 +258,23 @@ func (a *appImpl) close(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, a.limits.ShutdownTimeout)
 	defer cancel()
 
-	// Effects first, and all of them in parallel: each dispatcher gets a short
+	// "Stop accepting HTTP" is the first step of §16.4's order, and in a dev build
+	// there is a real socket to stop accepting on. It also unlinks the recorded
+	// inspector address, so an orderly quit leaves nothing behind for `allons
+	// inspect` to mistake for a crashed replica (devserver_dev.go). A no-op in a
+	// release build.
+	var errs []error
+	if err := a.dev.stop(ctx); err != nil {
+		errs = append(errs, err)
+	}
+
+	// Effects next, and all of them in parallel: each dispatcher gets a short
 	// grace period to finish what is in flight, and serializing those grace
 	// periods across workspaces would spend the whole deadline on the first
 	// two. Anything still running is cancelled and recovered on the next start
 	// — that is what the outbox is for.
 	a.stopEffects(ctx, open)
 
-	var errs []error
 	for _, w := range open {
 		if err := w.close(ctx); err != nil {
 			errs = append(errs, err)

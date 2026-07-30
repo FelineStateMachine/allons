@@ -847,12 +847,23 @@ error: replica alice is not running — no inspector address is recorded at .all
   answers while the process is stopped.
 ```
 
-At this milestone **no build binds a localhost port** — `allons dev` reserves
-one and the asset server is in-process — so a dev replica records no address and
-that message is what you get. Until the framework binds it, serve `App.Handler()`
-on a port yourself and pass `--url`. The targeting flags select which replica
-otherwise, spelled as they are everywhere else: `--replica`, `--workspace`,
-`--data-dir`, `--session`, `--app`.
+A running dev replica **is** found by name, with no flags inside a project. A dev
+build binds a loopback port during `App.Start` and writes the address to
+`<data-dir>/inspector.url`; `App.Close` removes it. So the message above means
+what it says — nothing is running here — and its sibling, *"recorded its
+inspector at … but nothing is listening there"*, means the process that wrote the
+file died rather than quit. The targeting flags choose which replica's directory
+is read, spelled as they are everywhere else: `--replica`, `--workspace`,
+`--data-dir`, `--session`, `--app`. `--url` still exists for a replica this
+machine has no data directory for — one behind an SSH tunnel, or one in CI.
+
+A **release build binds nothing and writes nothing.** The listener is compiled
+out with the inspector (`local/devserve` is imported only under `-tags
+dev`/`allons_dev`), so a shipped application never opens a port for a local
+process to find. That asymmetry is deliberate: on your machine the port grants
+strictly less than the data directory it sits in — identifiers, counts and
+reasons, not payloads — and on a user's machine it would be a socket nobody asked
+for in front of an application's own write routes.
 
 ---
 
