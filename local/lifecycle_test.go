@@ -28,6 +28,12 @@ func testConfig(t *testing.T) Config {
 		// Quiet by default: a test that fails should be readable, and the
 		// framework logs one line per migration and per workspace open.
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		// Offline by default, so that a test about effects or the dev listener does
+		// not bind a UDP socket on the way past. Under `-tags iroh` the default
+		// (autostart on) is a real endpoint, and thirty tests that do not mention
+		// sync should not each open one. replication_test.go leaves it at the
+		// default on purpose — the default is part of what it asserts.
+		Sync: SyncConfig{Autostart: AutostartOff},
 	}
 }
 

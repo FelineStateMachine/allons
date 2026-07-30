@@ -47,6 +47,13 @@ type workspaceImpl struct {
 	// on every transaction and must not queue behind a status read.
 	effects atomic.Pointer[effectDispatcher]
 
+	// repl is this workspace's replication engine and the view of the App's
+	// endpoint it reads (replication.go). It is built during open and never
+	// replaced, so Workspace.Sync is never nil: DESIGN.md §3.1 gives a workspace
+	// "one sync engine", and an engine that appeared only after Start would make
+	// every call site defend against a nil.
+	repl *wsRepl
+
 	mu      sync.RWMutex
 	closed  bool
 	storage diag.StorageState
@@ -109,6 +116,17 @@ func (a *appImpl) openWorkspaceAt(ctx context.Context, id WorkspaceID, name stri
 	}
 	w.pub = &Workspace{impl: w}
 
+	// The engine is built before the workspace is published, so nothing can
+	// observe a workspace whose Sync() is nil. Building it touches neither the
+	// network nor the log — sync.New promises that — which is what lets it happen
+	// inside Open (DESIGN.md §3.1).
+	repl, err := a.newRepl(w)
+	if err != nil {
+		db.Close(ctx)
+		return nil, fmt.Errorf("local: build the sync engine for workspace %s: %w", id.Short(), err)
+	}
+	w.repl = repl
+
 	if err := w.loadOrCreateRecord(ctx, name, isNew); err != nil {
 		db.Close(ctx)
 		return nil, err
@@ -151,6 +169,7 @@ func (a *appImpl) openWorkspaceAt(ctx context.Context, id WorkspaceID, name stri
 	}
 	a.open[id] = w
 	started, registered, policy := a.started, len(a.effects), a.effectPolicy
+	autostart := a.cfg.Sync.Autostart.on()
 	a.mu.Unlock()
 
 	// A workspace opened after Start gets its dispatcher here; one opened
@@ -158,6 +177,18 @@ func (a *appImpl) openWorkspaceAt(ctx context.Context, id WorkspaceID, name stri
 	// workspace (DESIGN.md §7.6).
 	if started && registered > 0 {
 		w.startDispatcher(policy)
+	}
+
+	// The same shape for replication, and the same reason: a workspace opened
+	// after Start must not be the one workspace that silently never syncs.
+	if started && autostart {
+		if err := a.startEngine(w); err != nil {
+			// Not fatal, for the reason startReplication gives: the local
+			// database is the product, and a workspace that opens without
+			// replication is usable while one that refuses to open is not.
+			w.log.Error("could not start replication for this workspace",
+				slog.String("err", err.Error()))
+		}
 	}
 
 	return w.pub, nil
@@ -286,6 +317,16 @@ func (w *workspaceImpl) commit(ctx context.Context, fn func(tx *Tx) error) error
 	// Same reason, one layer down: the dispatcher reads the outbox on its own
 	// connection, so waking it before the commit landed would show it nothing.
 	w.wakeEffects()
+
+	// And the same again for the network. This is the push path of
+	// DESIGN.md §8.3 — the reason a keystroke on one device appears on another in
+	// milliseconds instead of within one anti-entropy interval — and it is purely
+	// an optimisation: nothing depends on it arriving. Only when the transaction
+	// authored something, because a commit that emitted no operation has nothing
+	// for a peer to want.
+	if tx.emitted > 0 {
+		w.repl.committed(ctx)
+	}
 	return nil
 }
 
@@ -317,8 +358,7 @@ func (w *workspaceImpl) publish(ctx context.Context, notices []notice) {
 
 func (w *workspaceImpl) status() diag.WorkspaceStatus {
 	w.mu.RLock()
-	defer w.mu.RUnlock()
-	return diag.WorkspaceStatus{
+	st := diag.WorkspaceStatus{
 		ID:            w.id.String(),
 		Name:          w.name,
 		State:         diag.Active,
@@ -327,6 +367,13 @@ func (w *workspaceImpl) status() diag.WorkspaceStatus {
 		Replication:   diag.Isolated,
 		Local:         diag.LocalState{Committed: true},
 	}
+	w.mu.RUnlock()
+
+	// Outside the lock: this reads the engine's live peer list and one row of the
+	// durable ledger, and neither should be able to queue behind a commit
+	// recording storage health (replication.go).
+	w.replicationStatus(&st)
+	return st
 }
 
 func (w *workspaceImpl) close(ctx context.Context) error {
@@ -341,6 +388,19 @@ func (w *workspaceImpl) close(ctx context.Context) error {
 	w.app.mu.Lock()
 	delete(w.app.open, w.id)
 	w.app.mu.Unlock()
+
+	// Replication first, for the same reason and a stronger one: an inbound batch
+	// applying into a closed database would report a storage failure for what was
+	// an orderly quit, and the peer that sent it would be told its operations were
+	// refused when they were merely late. Idempotent, so the App's own shutdown —
+	// which stops every engine before any store closes (§16.4) — leaves nothing to
+	// do here.
+	if w.repl != nil {
+		if err := w.repl.stop(ctx); err != nil {
+			w.log.Warn("the sync engine did not stop within the deadline",
+				slog.String("err", err.Error()))
+		}
+	}
 
 	// Before the store, always: a dispatcher recording an outcome against a
 	// closed database would log a failure for work that actually succeeded,

@@ -172,6 +172,26 @@ the total wall clock — and why `Limits.MaxOpsPerBatch` stays at 256 regardless
 Both revert to the measured optimum once this entry is closed, which is one more
 reason it needs an owner.
 
+**Reachable in production as of 0.1.0, for the first time.** The wiring milestone
+built `local/synclog.go`, whose `Apply` calls `Workspace.ApplyBatch` — so the path
+these numbers describe is now the path a real application's catch-up takes, at the
+engine's `MaxApplyBatch` of 64, rather than one a benchmark had to construct.
+Nothing about the measurement changed; what changed is that a design partner can
+now hit it. That is what makes the 0.1.0 assignment above binding rather than
+aspirational.
+
+One thing the wiring settled, and it removes an option: **the interim mitigation
+cannot be expressed at the seam.** "Skip state projections during a catch-up and
+rebuild once at the end" needs to know that a batch *is* a catch-up, and nothing on
+the receiving side knows: `sync.Log.Apply` is handed envelopes and no session
+context, deliberately (`sync` must not learn about projections, and `local` must
+not learn about session state). If the `Reducer` contract change slips, the flag
+therefore has to be inferred inside `local` — the two candidates being the adapter
+watching for full batches, or `Workspace.ApplyBatch` gaining an explicit
+"catch-up" variant that the adapter alone calls. Both are worse than the contract
+change, and both are cheaper than a partner's first cold join, so whoever owns this
+should choose deliberately rather than discover it under time pressure.
+
 ---
 
 ## A persistent peer block does not survive a restart
@@ -387,13 +407,24 @@ from a wrong answer: the panel does not claim a number it does not have.
 **Found at** 0.1-f.
 **Must be resolved by** 0.2.0. Was filed against 0.1-d, which shipped without it.
 
-`State` is always `active`, and `QuarantinedOps`, `Conflicts`, `Peers` and `Epoch`
-stay zero. The inspector does not rely on them — it reads the log directly — and
-raises a `StateNote` when the two disagree, which is tested.
+`State` is always `active`, and `QuarantinedOps`, `Conflicts` and `Epoch` stay
+zero — as does `Local.PendingOps`, which is the "committed here, acknowledged
+nowhere" count §14.1 pairs with `Synced`. The inspector does not rely on them — it
+reads the log directly — and raises a `StateNote` when the two disagree, which is
+tested.
 
 That mitigation is also the hazard: anything else that trusts `WorkspaceStatus`
-gets zeros and no warning. The struct reads like a summary and is currently a
+gets zeros and no warning. The struct reads like a summary and is partly a
 placeholder.
+
+**Narrowed at 0.1.0.** `Peers`, `Replication`, `PartialCurrent` and `PartialTotal`
+are now fed, by `local/replication.go`'s `replicationStatus`, from the engine's
+live peer list plus one read of `peer_heads` and the `peer_acks` ledger. So
+"synchronized" is §14.1's definition evaluated against the ledger rather than a
+constant, and `Status.Network` is measured from the endpoint and the peers' paths
+rather than hard-coded to `offline`. The remaining fields are the ones that need
+the epoch (§12), the conflict table (§7), and a quarantine count on the status
+path — none of which have a reader that would notice today.
 
 ---
 
@@ -436,41 +467,83 @@ feels.
 
 ---
 
-## `local` builds no transport and no engine, so nothing in the product can pair
+## An inbound connection cannot be routed when several workspaces replicate at once
 
-**Found at** 0.1-e, implementing pairing by ticket.
-**Must be resolved by** 0.2.0, and realistically before any design partner runs
-0.1.0 — ROADMAP's exit criterion for v0.1.0 is a partner using a real tool across
-three of their own devices, which this blocks outright.
+**Found at** 0.1.0, wiring `local` to the sync stack. It is the one thing that
+wiring could not finish, rather than a thing it chose to skip.
+**Must be resolved by** 0.2.0, which is where membership decides who may connect at
+all and is therefore the release that has to touch this code anyway.
 
-Every piece of pairing exists and is tested. `local/pairing` mints and parses an
-offer, `(*sync.Engine).AddPeer` turns its ticket into a peer, and
-`local/sync/pair_iroh_test.go` drives the whole path over two real iroh endpoints
-and asserts that the two replicas converge.
+DESIGN.md §1 gives the App **one** endpoint — "one DB per workspace, shared
+endpoint" — and §3.1 gives each workspace **one** engine. `transport.Transport` has
+exactly one `Accept`, so `local` owns the accept loop and hands each inbound
+connection to one workspace's engine (`local/endpoint.go`, `netKit.deliver`).
 
-What does not exist is the wiring in `local`. `App` holds no
-`transport.Transport`: `App.Start` still starts only the effect dispatchers, no
-endpoint key is loaded from `keys/endpoint.key` (§9.1 names the file and nothing
-writes it), there is no production `sync.Log` adapter over a workspace — the one
-in `local/sync/replica_test.go` says in its own comment that the real one "belongs
-in `local`, alongside the wiring that constructs the Engine" — and
-`(*Workspace).Sync() *sync.Engine`, which §3.6 specifies and §3.1 lists, is not
-declared at all.
+Deciding *which* workspace has no complete answer at that layer. The workspace is
+named in the connection's HELLO, HELLO is read by the engine's own handshake after
+the control stream opens (§8.1, §8.3), and peeking at it above the engine would
+mean reimplementing the handshake outside the code that owns it. Handing it to the
+wrong engine is worse than refusing: the wrong engine refuses the HELLO as "another
+workspace", which is a *semantic* refusal, so the dialer backs off on §8.3's hard
+budget and the user is shown "incompatible" for a peer that is perfectly
+compatible.
 
-So an application at this commit can pair only by constructing an engine itself,
-which means reimplementing the adapter and the endpoint key in application code.
-Two visible consequences: `App.Status()` reports `Network: offline` and
-`Replication: isolated` by construction rather than by measurement, and
-`allons pair` can check an offer but not redeem one.
+So the routing rule today is: one replicating workspace takes everything; several
+are narrowed to whichever engine already knows the endpoint; and anything still
+ambiguous is refused with `CloseBusy` and a reason that names this limitation.
+`CloseBusy` and not `CloseNotAMember` because the condition is transient — adding
+the peer, or stopping the other workspace, makes the next dial succeed — and
+because a refusal before any HELLO lands on the dialer's *network* backoff rather
+than §8.3's semantic one, so the peer keeps retrying gently instead of being told
+for an hour that it is incompatible.
 
-That last one stays true after the wiring lands, for a different and structural
-reason: one generic `allons` binary has never seen an application's generated
-`local.Schema`, so it cannot open a workspace, and §14.5's inspector is read-only
-by §3.2a — there is no route through which a CLI could ask a running replica to
-add a peer. Redemption belongs in the application, which is where `DESIGN.md` §4.5
-puts it. `cmd/allons/pair.go` says so in its own comment so that nobody files it
-as a gap twice.
+Harmless for every application that exists, and the boundary is exact rather than
+vague: it bites only when **two or more workspaces are replicating in one process
+and a device none of them has a ticket for dials in**. `AutoWorkspace` — the
+default bootstrap, and what `allons new` scaffolds — produces one workspace. The
+case that does arise, a peer we were handed a ticket for, is the case the
+endpoint-match rule covers.
 
-Harmless only in the sense that nothing is wrong: no code is half-wired and no
-data is at risk. It is a missing seam rather than a defect, and it is the last
-thing between 0.1.0's parts and 0.1.0's promise.
+Two candidate fixes, and they are not equivalent:
+
+- **A workspace-scoped ALPN.** `AppID + "/sync/1/" + workspace_id`, so the
+  demultiplexing happens in QUIC where it costs nothing. It needs an ALPN per
+  accepting workspace and a dialer that knows which to request, which means
+  `transport.Addr` or `Ticket` carrying it — a change to the transport interface,
+  and §8.1 fixes the ALPN's shape, so it is a specification question and not only
+  an implementation one.
+- **A demultiplexing pre-HELLO**, where `local` reads one frame before handing the
+  connection over. Cheaper to reach and worse: it puts a second parser in front of
+  the handshake and a second place for the workspace check to be wrong.
+
+The first is almost certainly right. Either way it wants doing beside membership,
+because a 0.2.0 peer must prove it may connect *to this workspace* before we spend
+a session on it, and that is the same question stated once instead of twice.
+
+---
+
+## `allons pair` inspects an offer and cannot redeem one
+
+**Found at** 0.1-e; re-confirmed at 0.1.0 once the wiring landed, which is what
+turned it from "not yet" into "not ever, here".
+**Resolution: none.** This is a boundary, not a deferral, and it is recorded so
+nobody files it a third time.
+
+The wiring milestone made everything else about pairing reachable from an
+application: `Workspace.Sync()`, `Workspace.Ticket()`, `sync.Engine.AddPeer`, and
+`pairing.Redeem` on top of them. `allons pair` still cannot redeem, for two
+structural reasons that no amount of wiring in `local` changes:
+
+- **The binary has no reducers.** A workspace opens with the application's
+  generated `local.Schema` (§3.1), and `allons` is one generic executable that has
+  never seen it. It cannot open a workspace, so it cannot own an engine for one.
+  This is the same reason `allons inspect` is an HTTP client of the running
+  application rather than a reader of its database.
+- **The inspector is read-only by design.** §14.5's panels are served by the
+  application and §3.2a makes every framework read query-only, so there is no route
+  through which a CLI could ask a running replica to add a peer.
+
+Redemption belongs in the application, which is where DESIGN.md §4.5 puts it — the
+invitation flow there is a pair of the application's own handlers — and §17 lists no
+`pair` verb at all. `cmd/allons/pair.go` says all of this in its own package
+comment, at length, and remains the place to read it.

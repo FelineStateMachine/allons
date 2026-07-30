@@ -876,8 +876,8 @@ already holds it, and an expiry. `local/pairing` mints and parses them, and
 
 ```go
 // On the device that already has the workspace.
-ticket, err := app.Transport().Ticket(ctx)          // where this device is reachable
-offer, err := pairing.Mint(workspaceID, ticket, pairing.Options{
+ticket, err := ws.Ticket(ctx)                       // where this device is reachable
+offer, err := pairing.Mint(oplog.WorkspaceID(ws.ID()), ticket, pairing.Options{
 	Name:     "Notes",                              // shown to the joining device
 	Lifetime: pairing.DefaultLifetime,              // 24h; a week is the ceiling
 })
@@ -885,8 +885,14 @@ show(offer.Encode())                                // allons-pair:v1:…
 
 // On the joining device.
 offer, err := pairing.Parse(pasted)
-err = pairing.Redeem(ctx, ws.Sync(), offer, ws.ID(), time.Now())
+err = pairing.Redeem(ctx, ws.Sync(), offer, oplog.WorkspaceID(ws.ID()), time.Now())
 ```
+
+`ws.Sync()` is the engine `App.Start` already started for you, and it is never
+nil: in a build without the native transport it converges with nobody and
+`AddPeer` fails with an error naming the build tag, rather than panicking. Asking
+for a ticket binds the endpoint if nothing has yet, which is why `Config.Sync`'s
+`Autostart` can be off on a device that should not be reachable until someone asks.
 
 Read this part before you use it, because the version you are holding protects
 less than the version that is designed:
@@ -993,12 +999,13 @@ Ordered by how likely it is to cost you an afternoon. Milestones are from
 `ROADMAP.md`; the correctness items live in `docs/deferred.md`, which names
 every knowingly-incomplete thing and the milestone that must resolve it.
 
-**Sync works and nothing in `local` starts it.** The transport is real (0.1-b),
-the protocol is hardened (0.1-d), and pairing by ticket converges two replicas
-over iroh in a test (0.1-e) — but `local.App` opens no endpoint and
-`Workspace.Sync()` does not exist yet, so an application cannot pair without
-constructing a `sync.Engine` itself. That wiring is the next thing to land; see
-`docs/deferred.md`.
+**A cold join recomputes the read model once per batch.** Sync is wired: `App.Start`
+binds the endpoint and starts an engine per workspace, `ws.Sync()` is §3.6's
+surface, and two applications converge through it. What is not fixed is the cost of
+catching up — a state projection with no changed-set recomputes in full for every
+64-operation transaction a peer sends, which is quadratic in the table it reads.
+It is the first entry in `docs/deferred.md` assigned to 0.1.0 for that reason, and
+it is the thing to know before pointing a new device at a large workspace.
 
 **Two devices are unverified.** Gate B's check 1 — an in-process loopback dial —
 passes. Checks 2 and 3, two machines on a LAN and two across NATs, have not been

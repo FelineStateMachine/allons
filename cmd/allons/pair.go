@@ -41,10 +41,13 @@ import (
 // So minting and redeeming live in the application, on `local/pairing` plus
 // `(*sync.Engine).AddPeer` — which is where DESIGN.md §4.5 puts them too: the
 // invitation flow there is a pair of the application's own HTTP handlers, and §17
-// lists no `pair` verb at all. What a generic binary *can* do with an offer is
-// read it, judge it, and dial it, and that turns out to be the moment the warning
-// matters: it is the command to run on the string in the chat log, before it
-// becomes a device.
+// lists no `pair` verb at all. Both halves are reachable there as of 0.1.0:
+// `(*local.Workspace).Ticket` mints the address and `(*local.Workspace).Sync` is
+// the engine `pairing.Redeem` consumes, so an application needs the eight lines in
+// docs/daily.md §13 and no engine of its own. What a generic binary *can* do with
+// an offer is read it, judge it, and dial it, and that turns out to be the moment
+// the warning matters: it is the command to run on the string in the chat log,
+// before it becomes a device.
 //
 // # The warning is not suppressible
 //

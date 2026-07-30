@@ -37,6 +37,13 @@ type appImpl struct {
 	// behaviour, so nothing outside those four files needs a conditional.
 	dev devKit
 
+	// net is the App's single sync endpoint and the demultiplexer that routes
+	// inbound connections to each workspace's engine (endpoint.go). One per App,
+	// not one per workspace: DESIGN.md §1 puts keys/endpoint.key beside the
+	// workspaces rather than inside one, and §3.1 gives the App the endpoint and
+	// the workspace the engine.
+	net *netKit
+
 	// reducers is the generated registry, built once from the schema. Nothing
 	// mutates it after Open, so it needs no lock.
 	reducers Reducers
@@ -71,6 +78,7 @@ func open(ctx context.Context, cfg Config) (*App, error) {
 	}
 
 	cfg.Limits = cfg.Limits.withDefaults()
+	cfg.Sync = cfg.Sync.withDefaults()
 	if cfg.ALPN == "" {
 		cfg.ALPN = cfg.AppID + "/sync/1"
 	}
@@ -114,6 +122,16 @@ func open(ctx context.Context, cfg Config) (*App, error) {
 		return nil, err
 	}
 
+	// The endpoint key is read here and used at Start: DESIGN.md §3.1 requires
+	// Open to touch no network, and §9.1 puts the key in keys/endpoint.key. It
+	// exists after the first Open even in a build that can never bind a socket,
+	// which is what keeps the endpoint identity — and therefore every ticket
+	// already shared — stable across a rebuild that adds networking.
+	endpointSecret, err := loadEndpointKey(dataDir)
+	if err != nil {
+		return nil, err
+	}
+
 	indexPath := filepath.Join(dataDir, "workspaces", "index.json")
 	index, err := loadIndex(indexPath)
 	if err != nil {
@@ -145,6 +163,9 @@ func open(ctx context.Context, cfg Config) (*App, error) {
 	}
 	app := &App{impl: a}
 	a.pub = app
+	// Before any workspace opens, because opening one builds its engine and the
+	// engine's transport is a view onto this.
+	a.net = newNetKit(a, endpointSecret)
 
 	// Restore the previously active workspace before Bootstrap runs, so that
 	// AutoWorkspace does not create a second "Personal" on every launch.
@@ -214,12 +235,20 @@ func (a *appImpl) start(ctx context.Context) error {
 	a.started = true
 	a.mu.Unlock()
 
-	// v0.0.x has no networking at all: Start exists so that the lifecycle is
-	// the same shape here as it will be once the endpoint and the sync engine
-	// live behind it, rather than a second wiring path appearing later. What
-	// it does start is one effect dispatcher per open workspace (§7.6), which
-	// is also where an outbox left mid-flight by a crash is recovered.
+	// Effects first: one dispatcher per open workspace (§7.6), which is also
+	// where an outbox left mid-flight by a crash is recovered. Before the
+	// network, because the first operation a peer hands us can queue an effect,
+	// and a dispatcher that started afterwards would leave that row waiting for
+	// the next launch.
 	a.startEffects()
+
+	// Then the endpoint and one engine per open workspace (§3.1's "Start starts
+	// endpoint + accept loop"). Off if the application asked for that; a
+	// failure to bind is logged and never fatal — see startReplication for why
+	// this and the dev listener below answer that question differently.
+	if a.cfg.Sync.Autostart.on() {
+		a.startReplication(ctx)
+	}
 
 	// Last, and only in a dev build: the localhost port the inspector is reached
 	// on (DESIGN.md §14.5, §17). Binding after the dispatchers are up means the
@@ -265,6 +294,16 @@ func (a *appImpl) close(ctx context.Context) error {
 	// release build.
 	var errs []error
 	if err := a.dev.stop(ctx); err != nil {
+		errs = append(errs, err)
+	}
+
+	// Then replication, which is §16.4's next two steps in its order: stop the
+	// accept loop and let each session say Bye and collect outstanding ACKs
+	// (bounded, syncDrainBudget), then close the endpoint so peers see a
+	// deliberate close rather than a timeout. Before the effect dispatchers and
+	// long before the stores close, because an engine still applying a batch into
+	// a closed database would log a storage failure for an orderly quit.
+	if err := a.stopReplication(ctx, open); err != nil {
 		errs = append(errs, err)
 	}
 
@@ -452,15 +491,22 @@ func (a *appImpl) setActive(ctx context.Context, id WorkspaceID) error {
 }
 
 func (a *appImpl) status() diag.Status {
+	// The lock covers the maps and nothing else. Both halves below read a
+	// database and a live engine, and holding a.mu across those would make a
+	// status page able to delay opening a workspace.
 	a.mu.RLock()
-	defer a.mu.RUnlock()
+	active := a.open[a.activeID]
+	open := make([]*workspaceImpl, 0, len(a.open))
+	for _, w := range a.open {
+		open = append(open, w)
+	}
+	a.mu.RUnlock()
 
-	// v0.0.x has no networking, so Network is Offline and Replication is
-	// Isolated by construction rather than by measurement. Local is the only
-	// state that carries a real claim here, and it is the one that matters:
-	// "saved on this device" is true with no peers at all.
+	// Local is the state that carries the claim that matters, and it is true with
+	// no peers at all: "saved on this device" is what DESIGN.md rule 1 promises
+	// and it never depends on the network.
 	st := diag.Status{
-		Network:        diag.Offline,
+		Network:        a.networkState(open),
 		Replication:    diag.Isolated,
 		Storage:        diag.Healthy,
 		Workspace:      diag.Active,
@@ -468,11 +514,17 @@ func (a *appImpl) status() diag.Status {
 		PartialTotal:   1,
 		PartialCurrent: 1,
 	}
-	if w, ok := a.open[a.activeID]; ok {
-		ws := w.status()
+	if active != nil {
+		// Replication is reported for the workspace the window is displaying,
+		// because "2 of 3 devices up to date" is a claim about one workspace's
+		// members and summing several would be a number about nothing.
+		ws := active.status()
 		st.Storage = ws.Storage
 		st.StorageReason = ws.StorageReason
 		st.Workspace = ws.State
+		st.Replication = ws.Replication
+		st.Peers = ws.Peers
+		st.PartialCurrent, st.PartialTotal = ws.PartialCurrent, ws.PartialTotal
 	}
 	return st
 }

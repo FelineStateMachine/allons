@@ -22,12 +22,14 @@ work. This file says only what exists **today**.
 Networking exists and is not finished. The transport over iroh works and Gate B's
 in-process loopback dial passes; **Gate B's LAN and NAT checks have not run**,
 because they need two machines, and `docs/gate-b.md` is deliberately blunt about
-which of the three checks is which. Pairing a second device is `ROADMAP.md` 0.1-e:
-a pairing offer turns a ticket into a peer, and two replicas converge over real
-iroh endpoints in one process — but nothing in `local` starts an engine yet, so an
-application cannot pair without building one itself (`docs/deferred.md`). An offer
-is a bearer token that **cannot be revoked at v0.1.0**, because membership is
-0.2.0; `docs/daily.md` §13 says exactly what that costs.
+which of the three checks is which. Replication is reachable from an application:
+`App.Start` binds the endpoint from `keys/endpoint.key`, `Workspace.Sync()` is
+`DESIGN.md` §3.6's engine, and two whole `local.App`s pair by a pasted offer and
+converge — asserted in one process over the simulator by default and over real iroh
+under `-tags iroh`. An offer is a bearer token that **cannot be revoked at
+v0.1.0**, because membership is 0.2.0; `docs/daily.md` §13 says exactly what that
+costs. A cold join is also slower than it should be, for a read-model reason
+`docs/deferred.md` assigns to 0.1.0.
 
 The wire vocabulary is frozen as of v0.1.0 and the freeze is enforced rather than
 documented: application code cannot emit framework kinds, a model cannot claim a

@@ -1,10 +1,14 @@
 package local
 
 import (
+	"context"
 	"io/fs"
 	"log/slog"
 	"net/http"
 	"time"
+
+	"github.com/FelineStateMachine/allons/local/sync"
+	"github.com/FelineStateMachine/allons/local/transport"
 )
 
 // Config is everything an application declares about itself. Every field
@@ -52,8 +56,9 @@ type Config struct {
 	// generated; only the retry budget is an application's to tune.
 	EffectPolicy EffectPolicy
 
-	// Sync configures the replication engine. Not yet used at v0.0.x, which
-	// has no networking at all.
+	// Sync configures the replication engine: the relay to fall back to, how
+	// often anti-entropy runs, and whether Start brings the network up at all
+	// (DESIGN.md §3.1). The zero value replicates with the documented defaults.
 	Sync SyncConfig
 
 	// Clock overrides the wall-clock source. Tests and the simulator inject
@@ -194,12 +199,104 @@ func (l Limits) withDefaults() Limits {
 	return l
 }
 
-// SyncConfig configures replication. At v0.0.x there is no networking, so the
-// only field that has an effect is Autostart, which is false throughout.
+// SyncConfig configures replication (DESIGN.md §3.1: "relay config,
+// anti-entropy interval, autostart").
+//
+// Every zero value here means *the documented default*, never "off" — the same
+// convention sync.Options keeps, and for the same reason: a field somebody
+// forgot must not silently remove the correctness backstop. That is why
+// Autostart is a three-valued type rather than a bool. A bool's zero value would
+// make "I did not configure sync" mean "never replicate", and an application
+// shipped that way looks like a convergence bug for as long as it takes somebody
+// to think of looking at the config.
 type SyncConfig struct {
-	Autostart           bool
-	AntiEntropyInterval time.Duration // 30s, jittered
-	RelayURL            string
+	// Autostart decides whether App.Start binds the endpoint and starts an
+	// engine for every open workspace. Zero is AutostartDefault, which is on.
+	Autostart Autostart
+
+	// AntiEntropyInterval is how often a live session re-exchanges heads. Zero
+	// means sync.DefaultAntiEntropyInterval — 30s, jittered (DESIGN.md §8.3).
+	//
+	// It is the one timing knob worth exposing, because it is the *only* thing
+	// that bounds convergence latency when every push is lost: shortening it
+	// costs a small frame per peer per interval and lengthening it is how a
+	// battery-conscious build trades latency for radio.
+	AntiEntropyInterval time.Duration
+
+	// RelayURL replaces the relay set with a single relay. Empty keeps whatever
+	// the transport's preset configures.
+	RelayURL string
+
+	// DisableRelay removes relays entirely, so a direct path is the only path.
+	// This is how an application says "this machine must not talk to anyone
+	// else's infrastructure", and how a test asserts it measured hole punching
+	// rather than a relay round trip.
+	DisableRelay bool
+
+	// BindAddr is the local UDP address to bind, in host:port form. Empty means
+	// the transport's default: all interfaces, ephemeral port.
+	//
+	// It constrains one socket rather than the endpoint — "127.0.0.1:0" still
+	// binds an IPv6 socket on all interfaces (docs/gate-b.md §4.7) — so it is
+	// not what makes anything hermetic. DisableRelay is.
+	BindAddr string
+
+	// Endpoint overrides how the transport is created. Nil means the built-in
+	// iroh endpoint, keyed by keys/endpoint.key (DESIGN.md §9.1).
+	//
+	// It is the seam the simulator arrives through: localtest supplies a
+	// deterministic transport.Transport, which is what lets two whole
+	// local.Apps converge in one process with no CGO, no network, and no iroh
+	// (DESIGN.md §2). Nothing but a test and the harness should set it — like
+	// Clock, it is a documented injection point and not a feature.
+	//
+	// The App closes whatever this returns during its own shutdown, in
+	// DESIGN.md §16.4's order.
+	Endpoint func(ctx context.Context) (transport.Transport, error)
+}
+
+// Autostart is whether App.Start brings replication up. It is three-valued so
+// that the zero value can mean "the documented default" instead of "off"; see
+// SyncConfig.
+type Autostart int
+
+const (
+	// AutostartDefault is the zero value, and means AutostartOn.
+	AutostartDefault Autostart = iota
+	// AutostartOn makes App.Start bind the endpoint and start an engine per
+	// open workspace, which is DESIGN.md §3.1's "Start starts endpoint +
+	// accept loop".
+	AutostartOn
+	// AutostartOff leaves the network alone: Start binds nothing and starts no
+	// engine, which is what `--offline` and most tests want. Workspace.Sync
+	// still returns a working engine, and starting it binds the endpoint then —
+	// so "off" means "not until you ask", never "not available".
+	AutostartOff
+)
+
+// on reports whether App.Start should bring replication up.
+func (a Autostart) on() bool { return a != AutostartOff }
+
+// DefaultSyncConfig is the shipped configuration: replication on, anti-entropy
+// at DESIGN.md §8.3's interval, and whatever relays the transport's preset
+// chooses.
+func DefaultSyncConfig() SyncConfig {
+	return SyncConfig{
+		Autostart:           AutostartOn,
+		AntiEntropyInterval: sync.DefaultAntiEntropyInterval,
+	}
+}
+
+// withDefaults fills every zero field from DefaultSyncConfig.
+func (s SyncConfig) withDefaults() SyncConfig {
+	d := DefaultSyncConfig()
+	if s.Autostart == AutostartDefault {
+		s.Autostart = d.Autostart
+	}
+	if s.AntiEntropyInterval <= 0 {
+		s.AntiEntropyInterval = d.AntiEntropyInterval
+	}
+	return s
 }
 
 // ── first launch ────────────────────────────────────────────────────────────

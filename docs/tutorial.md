@@ -10,14 +10,14 @@ tutorial is *"staged honestly against what exists"* — one local window now, tw
 simulated replicas in a test later, two real windows syncing after that. This is
 the first stage.
 
-The reason is no longer that networking is missing. The transport is real, the sync
-engine negotiates and converges, and pairing by ticket works between two endpoints.
-What is missing is the wiring in between: `local.App` builds no transport and
-§3.1's `(*Workspace).Sync()` does not exist, so replication is reachable by
-constructing an engine directly and not by an application. `docs/deferred.md` has
-the entry, and it is the honest answer to "can I sync two devices with this yet" —
-no, and not for the reason you would guess. Gate B's LAN and NAT checks have also
-not run; `docs/gate-b.md` §5 is exact about which of the three checks passed.
+The reason is no longer that networking is missing, and no longer that it is
+unreachable either. `App.Start` binds an endpoint, `ws.Sync()` is the engine, and
+`docs/daily.md` §13 is the eight lines that pair a second device. What this
+walkthrough does not have is a *second window*: `allons dev --replicas N` still runs
+one, so showing you two would mean starting the same application twice by hand,
+which teaches you about your shell rather than about the framework
+(`docs/deferred.md`). Gate B's LAN and NAT checks have also not run;
+`docs/gate-b.md` §5 is exact about which of the three checks passed.
 
 The v0.1.0 promise, stated plainly because it decides whether you should build
 on this: **the wire vocabulary is frozen; the Go API and the DB schema are
