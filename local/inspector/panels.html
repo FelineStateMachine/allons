@@ -1,0 +1,359 @@
+{{/*
+  The inspector's markup (DESIGN.md §14.5).
+
+  Server-rendered, no script, one inline stylesheet. The framework's CSP allows
+  inline style and forbids inline script (§11.1), and the inspector must not
+  depend on the application serving htmx — a debugging surface that needs the
+  application to be working is not a debugging surface.
+
+  Every panel that can be empty says why it is empty. A blank table and a broken
+  query must never look the same, because they send a developer to two different
+  places.
+*/}}
+{{define "page"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>allons inspector{{if .Only}} · {{.Only}}{{end}}</title>
+{{if .Refresh}}<meta http-equiv="refresh" content="{{.Refresh}}">{{end}}
+<style>
+  :root { color-scheme: light dark; --line: #8883; --warn: #b3541e; --bad: #b3211e; --ok: #1e7b3c; }
+  body { font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 0; padding: 1rem 1.25rem 4rem; }
+  h1 { font-size: 1.1rem; margin: 0 0 .25rem; }
+  h2 { font-size: .95rem; margin: 2rem 0 .5rem; padding-bottom: .2rem; border-bottom: 1px solid var(--line); }
+  h3 { font-size: .85rem; margin: 1.2rem 0 .35rem; font-weight: 600; }
+  nav a { margin-right: .8rem; }
+  table { border-collapse: collapse; width: 100%; margin: .35rem 0 .8rem; }
+  th, td { text-align: left; padding: .18rem .5rem .18rem 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-weight: 600; white-space: nowrap; }
+  td.n { text-align: right; font-variant-numeric: tabular-nums; }
+  .states { display: grid; grid-template-columns: max-content 1fr; gap: 0 .8rem; margin: .5rem 0 0; }
+  .states dt { font-weight: 600; }
+  .states dd { margin: 0; }
+  .note { color: var(--warn); }
+  .bad { color: var(--bad); font-weight: 600; }
+  .ok { color: var(--ok); }
+  .muted { opacity: .7; }
+  .empty { opacity: .75; font-style: italic; }
+  .why { white-space: pre-wrap; }
+  code { background: #8881; padding: 0 .2rem; }
+  .chain { margin: .3rem 0 1rem; padding-left: .6rem; border-left: 2px solid var(--line); }
+  .chain div { white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>allons inspector <span class="muted">— {{.Process.AppID}}{{if .Process.Build}} · {{.Process.Build}}{{end}}</span></h1>
+<p class="muted">collected {{.Now.Format "15:04:05.000"}} · <a href="{{.Prefix}}">all panels</a>
+  · <a href="{{.Prefix}}?refresh=5">refresh every 5s</a>
+  · <a href="{{.Prefix}}/data">json</a></p>
+<nav>{{range .Panels}}<a href="{{$.Prefix}}/panel/{{.}}">{{.}}</a>{{end}}</nav>
+
+{{range .Notes}}<p class="note">{{.}}</p>{{end}}
+
+{{if not .Only}}{{template "process" .}}{{end}}
+
+{{$page := .}}
+{{range .Workspaces}}
+  <h2>workspace {{short .ID}}{{if .Name}} · {{.Name}}{{end}}{{if .Active}} <span class="ok">(active)</span>{{end}}</h2>
+  {{if .Err}}<p class="bad">{{.Err}}</p>{{end}}
+  {{template "workspace-states" .}}
+  {{if $page.Shows "last-command"}}{{template "panel-last-command" .}}{{end}}
+  {{if $page.Shows "reduce"}}{{template "panel-reduce" .}}{{end}}
+  {{if $page.Shows "queues"}}{{template "panel-queues" .}}{{end}}
+  {{if $page.Shows "peers"}}{{template "panel-peers" .}}{{end}}
+  {{if $page.Shows "quarantine"}}{{template "panel-quarantine" .}}{{end}}
+{{end}}
+
+{{if .Shows "correlation"}}{{template "panel-correlation" .}}{{end}}
+{{if .Shows "vocabulary"}}{{template "panel-vocabulary" .}}{{end}}
+</body>
+</html>
+{{end}}
+
+{{/*
+  The five states of §14.1, rendered as five things. There is deliberately no
+  aggregate indicator: "saved on this device" and "every known peer has it" are
+  different promises, and one green dot for both is how a local-first
+  application loses user trust.
+*/}}
+{{define "process"}}
+<h2>process</h2>
+<dl class="states">
+  <dt>summary</dt><dd>{{.Process.Status.Summary}}</dd>
+  <dt>network</dt><dd>{{.Process.Status.Network}}</dd>
+  <dt>local</dt><dd>committed={{.Process.Status.Local.Committed}} pending_ops={{.Process.Status.Local.PendingOps}}</dd>
+  <dt>replication</dt><dd>{{.Process.Status.Replication}} ({{.Process.Status.PartialCurrent}}/{{.Process.Status.PartialTotal}} devices current)</dd>
+  <dt>storage</dt><dd>{{.Process.Status.Storage}}{{with .Process.Status.StorageReason}} — <span class="bad">{{.}}</span>{{end}}</dd>
+  <dt>workspace</dt><dd>{{.Process.Status.Workspace}}</dd>
+  <dt>data dir</dt><dd>{{.Process.DataDir}}</dd>
+  <dt>alpn</dt><dd>{{.Process.ALPN}}</dd>
+  <dt>schema</dt><dd>version {{.Process.SchemaVersion}}, min readable {{.Process.SchemaMinReadable}},
+    hash {{or (short .Process.SchemaHash) "not set — this build's schema was not generated"}}</dd>
+</dl>
+{{end}}
+
+{{define "workspace-states"}}
+<dl class="states">
+  <dt>summary</dt><dd>{{.Status.Summary}}</dd>
+  <dt>state</dt><dd>{{.Status.State}}{{with .Status.StateReason}} — {{.}}{{end}}{{with .Degraded}} · degraded=<span class="bad">{{.}}</span>{{end}}
+    {{with .StateNote}}<br><span class="note">{{.}}</span>{{end}}</dd>
+  <dt>storage</dt><dd>{{.Status.Storage}}{{with .Status.StorageReason}} — <span class="bad">{{.}}</span>{{end}}</dd>
+  <dt>replica</dt><dd>{{short .Replica}} <span class="muted">(this device, in this workspace)</span></dd>
+  <dt>schema</dt><dd>operations authored here carry schema_ver {{.SchemaVersion}}</dd>
+</dl>
+{{/*
+  schema_meta verbatim. It is the answer to "what version is this database at",
+  which is the first question when two replicas refuse each other (§10.2), and it
+  holds no payload — only versions, hashes, and projection bookkeeping.
+*/}}
+{{if .Meta}}
+<table>
+  <tr><th>schema_meta</th><th></th></tr>
+  {{range $k, $v := .Meta}}<tr><td>{{$k}}</td><td>{{$v}}</td></tr>{{end}}
+</table>
+{{end}}
+{{end}}
+
+{{/*
+  Last command: what the HTTP layer saw, and what actually reached the log. A
+  200 with no operation behind it is the failure this panel exists to expose.
+*/}}
+{{define "panel-last-command"}}
+<h3>last command</h3>
+{{with .LastCommand.Err}}<p class="bad">{{.}}</p>{{end}}
+{{if .LastCommand.Chain}}{{template "chain" .LastCommand.Chain}}
+{{else}}<p class="empty">No mutating request has been recorded in this process.
+  Reads are counted rather than recorded — they emit no operation.</p>{{end}}
+<p class="muted">log holds {{plural .LastCommand.Total "operation"}}
+  ({{.LastCommand.Ours}} ours, {{.LastCommand.Quarantined}} stored unapplied);
+  {{if .LastCommand.NextSeqKnown}}our next sequence is {{.LastCommand.NextSeq}}
+  {{else}}this replica has authored nothing yet{{end}}</p>
+{{if .LastCommand.Ops}}
+<table>
+  <tr><th>op</th><th>kind</th><th>replica</th><th class="n">seq</th><th>hlc</th><th class="n">bytes</th><th>state</th><th>received</th></tr>
+  {{range .LastCommand.Ops}}
+  <tr>
+    <td><a href="/_allons/dev/explain/{{.OpID}}"><code>{{.Short}}</code></a></td>
+    <td>{{.Kind}} <span class="muted">v{{.SchemaVer}}</span></td>
+    <td>{{short .Replica}}{{if .Ours}} <span class="ok">ours</span>{{end}}</td>
+    <td class="n">{{.Seq}}</td>
+    <td>{{.Wall.Format "15:04:05.000"}}+{{.Counter}}</td>
+    <td class="n">{{.Bytes}}</td>
+    <td>{{if .Applied}}applied{{else}}<span class="note">quarantined</span>{{end}}</td>
+    <td>{{.ReceivedAt.Format "15:04:05.000"}}</td>
+  </tr>
+  {{end}}
+</table>
+{{else}}<p class="empty">The log is empty: nothing has been committed or received here.</p>{{end}}
+{{end}}
+
+{{/*
+  Reduce / project. The reducer table says which kinds this build can interpret
+  and how much of each it has; the projection table is the one that matters when
+  a query returns the wrong answer, because a projection behind the log is
+  invisible to every read that goes through it.
+*/}}
+{{define "panel-reduce"}}
+<h3>reduce / project</h3>
+{{with .Reduce.Err}}<p class="bad">{{.}}</p>{{end}}
+<p class="muted">{{.Reduce.Order}}</p>
+{{if .Reduce.Reducers}}
+<table>
+  <tr><th>kind</th><th class="n">introduced</th><th class="n">min readable</th><th class="n">applied</th><th class="n">quarantined</th><th>last</th></tr>
+  {{range .Reduce.Reducers}}
+  <tr><td>{{.Kind}}</td><td class="n">{{.Introduced}}</td><td class="n">{{.MinReadable}}</td>
+      <td class="n">{{.Applied}}</td>
+      <td class="n">{{if .Quarantined}}<span class="note">{{.Quarantined}}</span>{{else}}0{{end}}</td>
+      <td>{{if .LastHLC}}{{hlc .LastHLC}}{{else}}<span class="muted">never</span>{{end}}</td></tr>
+  {{end}}
+</table>
+{{end}}
+{{if .Reduce.Projections}}
+<table>
+  <tr><th>projection</th><th>flavour</th><th class="n">declared</th><th class="n">built by</th><th class="n">behind</th><th>note</th></tr>
+  {{range .Reduce.Projections}}
+  <tr>
+    <td>{{.Name}}</td><td>{{.Flavour}}</td>
+    <td class="n">v{{.Declared}}</td>
+    <td class="n">{{if .Built}}v{{.Recorded}}{{else}}<span class="bad">never</span>{{end}}</td>
+    <td class="n">{{if .Behind}}<span class="bad">{{.Behind}}</span>{{else}}0{{end}}</td>
+    <td class="why">{{if .Note}}<span class="note">{{.Note}}</span>{{else}}<span class="ok">in step with the log</span>{{end}}</td>
+  </tr>
+  {{end}}
+</table>
+{{else}}<p class="empty">No projections are registered. Every read goes to the base tables,
+  which is the right answer until an aggregate or a join is expensive enough to maintain.</p>{{end}}
+<p class="muted">log: {{plural .Reduce.LogCount "operation"}}, newest {{if .Reduce.LogMaxHLC}}{{hlc .Reduce.LogMaxHLC}}{{else}}—{{end}}
+  · epoch floor {{if .Reduce.Floor}}{{hlc .Reduce.Floor}} — a rebuild cannot reach below it{{else}}none: no epoch has been cut, so a rebuild reaches the whole log{{end}}</p>
+{{end}}
+
+{{/*
+  Queues. The change bus half is a freshness question; the outbox half is work
+  that either happened or did not, and an exhausted OnLocalCommit effect is
+  consequential and silent (§7.6).
+*/}}
+{{define "panel-queues"}}
+<h3>queues</h3>
+{{with .Queues.Err}}<p class="bad">{{.}}</p>{{end}}
+<p class="muted">{{.Queues.PreCoalescing}} · {{.Queues.Dropped}} deliveries dropped by full subscriber buffers
+  · {{.Queues.Reads}} reads not recorded</p>
+{{if .Queues.Events}}
+<table>
+  <tr><th>at</th><th>topic</th><th>entities</th><th>fields</th><th>origin</th></tr>
+  {{range .Queues.Events}}
+  <tr><td>{{.At.Format "15:04:05.000"}}</td><td>{{.Topic}}</td>
+      <td>{{range .Entities}}<code>{{short .}}</code> {{end}}</td>
+      <td>{{join .Fields}}</td>
+      <td>{{if .NoOrigin}}<span class="note">none — remote, or two requests merged in one window</span>
+          {{else}}{{if .Request}}<code>{{.Request}}</code>{{end}} {{short .Replica}}{{end}}</td></tr>
+  {{end}}
+</table>
+{{else}}<p class="empty">No change event has been delivered in this process.</p>{{end}}
+<p>outbox: {{.Queues.Outbox.Pending}} pending · {{.Queues.Outbox.Running}} running ·
+  {{.Queues.Outbox.Done}} done ·
+  {{if .Queues.Outbox.Dead}}<span class="bad">{{.Queues.Outbox.Dead}} dead</span>{{else}}0 dead{{end}}</p>
+{{with .Queues.Outbox.Err}}<p class="bad">{{.}}</p>{{end}}
+{{if .Queues.Outbox.Rows}}
+<table>
+  <tr><th class="n">id</th><th>effect</th><th>state</th><th class="n">attempts</th><th>next attempt</th><th>op</th><th>scope</th><th>last error</th></tr>
+  {{range .Queues.Outbox.Rows}}
+  <tr><td class="n">{{.ID}}</td>
+      <td>{{.Effect}}{{if not .Registered}} <span class="note">(not registered in this build)</span>{{end}}</td>
+      <td>{{if eq .State "dead"}}<span class="bad">dead</span>{{else}}{{.State}}{{end}}</td>
+      <td class="n">{{.Attempts}}</td>
+      <td>{{.NextAttempt.Format "15:04:05"}}{{if .Due}} <span class="muted">(due)</span>{{end}}</td>
+      <td>{{if .Op}}<a href="/_allons/dev/explain/{{.Op}}"><code>{{short .Op}}</code></a>{{else}}<span class="muted">—</span>{{end}}</td>
+      <td>{{.Scope}}{{if .UserVisible}} <span class="note">user-visible</span>{{end}}</td>
+      <td class="why">{{.LastError}}</td></tr>
+  {{end}}
+</table>
+{{else}}<p class="empty">The outbox is empty: no effect is queued, and none has failed.</p>{{end}}
+{{end}}
+
+{{/*
+  Peers. Sessions and the ledger are independent on purpose: a session view is
+  empty in a process with no transport, and the ledger still answers "which
+  replica are we missing operations from, and who has acknowledged ours".
+*/}}
+{{define "panel-peers"}}
+<h3>peers</h3>
+{{with .Peers.Err}}<p class="bad">{{.}}</p>{{end}}
+{{if .Peers.Sessions}}
+<table>
+  <tr><th>peer</th><th>why</th><th>path</th><th>rtt</th><th class="n">acked</th><th class="n">behind</th><th class="n">strikes</th><th>last ack</th></tr>
+  {{range .Peers.Sessions}}
+  <tr><td>{{.Label}}</td><td class="why">{{.Why}}</td><td>{{.Path}}</td>
+      <td>{{ms .RTT}}</td><td class="n">{{.AckedSeq}}</td>
+      <td class="n">{{if .Behind}}<span class="note">{{.Behind}}</span>{{else}}0{{end}}</td>
+      <td class="n">{{.Strikes}}</td>
+      <td>{{if .LastAck.IsZero}}<span class="note">never</span>{{else}}{{.LastAck.Format "15:04:05"}}{{end}}</td></tr>
+  {{end}}
+</table>
+{{else}}<p class="empty">No sync session exists in this process.</p>{{end}}
+<p>{{if .Peers.Synced}}<span class="ok">fully synchronized</span>{{else}}<span class="note">not fully synchronized</span>{{end}}
+  — {{.Peers.Note}}</p>
+{{if .Peers.Held}}
+<h3>what we hold, per replica</h3>
+<table>
+  <tr><th>replica</th><th class="n">held</th><th class="n">contiguous</th><th class="n">frontier</th><th class="n">missing</th><th></th></tr>
+  {{range .Peers.Held}}
+  <tr><td>{{short .Replica}}{{if .Ours}} <span class="ok">ours</span>{{end}}</td>
+      <td class="n">{{.Held}}</td><td class="n">{{.Contiguous}}</td><td class="n">{{.Max}}</td>
+      <td class="n">{{if .Missing}}<span class="bad">{{.Missing}}</span>{{else}}0{{end}}</td>
+      <td>{{if .Missing}}<span class="note">a gap: we hold operations above seq {{.Contiguous}},
+        so the contiguous head cannot advance and this replica cannot be caught up from
+        without the missing ones</span>{{end}}</td></tr>
+  {{end}}
+</table>
+{{end}}
+{{if .Peers.Acks}}
+<h3>what peers say they hold (ACK means fsynced, §8.2)</h3>
+<table>
+  <tr><th>peer</th><th>of replica</th><th class="n">acked</th><th class="n">behind</th><th>at</th></tr>
+  {{range .Peers.Acks}}
+  <tr><td>{{short .Peer}}</td><td>{{short .Replica}}{{if .OfOurs}} <span class="ok">ours</span>{{end}}</td>
+      <td class="n">{{.AckedSeq}}</td>
+      <td class="n">{{if .Behind}}<span class="note">{{.Behind}}</span>{{else}}0{{end}}</td>
+      <td>{{.AckedAt.Format "15:04:05"}}</td></tr>
+  {{end}}
+</table>
+{{end}}
+{{end}}
+
+{{/*
+  Quarantine. Grouped by what could not be interpreted, never by who sent it,
+  and the reason is the content: waiting on an upgrade, on a drain, or on a
+  milestone that has not shipped are three different actions.
+*/}}
+{{define "panel-quarantine"}}
+<h3>quarantine</h3>
+{{with .Quarantine.Err}}<p class="bad">{{.}}</p>{{end}}
+{{if .Quarantine.Groups}}
+<p>{{plural .Quarantine.Total "operation"}} stored but not applied. They are verified, retained,
+  and forwarded — an out-of-date replica is still a useful relay (§10.2).</p>
+{{range .Quarantine.Groups}}
+<p><b>{{.Kind}}</b> <span class="muted">schema_ver {{.SchemaVersion}}</span> ·
+  {{plural .Count "operation"}} · <code>{{.Reason}}</code>
+  {{if not .Known}}<span class="note">(kind unknown to this build)</span>{{end}}
+  {{if .Framework}}<span class="muted">framework vocabulary{{with .Milestone}}, arrives {{.}}{{end}}</span>{{end}}<br>
+  <span class="why">{{.Explain}}</span><br>
+  <span class="muted">first seen {{.First.Format "2006-01-02 15:04:05"}}, last {{.Last.Format "2006-01-02 15:04:05"}}
+  {{if .Samples}}· e.g. {{range .Samples}}<code>{{.Short}}</code> from {{short .Replica}} seq {{.Seq}}; {{end}}{{end}}</span></p>
+{{end}}
+{{else}}<p class="empty">{{.Quarantine.Note}}</p>{{end}}
+{{end}}
+
+{{/*
+  Correlation. One request, end to end — the panel that turns a vague report
+  into a five-minute fix.
+*/}}
+{{define "panel-correlation"}}
+<h2>correlation{{with .Focus}} · {{.}}{{end}}</h2>
+{{if .Chains}}
+{{range .Chains}}{{template "chain" .}}{{end}}
+{{else}}<p class="empty">No request has been recorded. Chains are in memory, bounded, and
+  cover mutating requests only; the operations themselves are always in the log.</p>{{end}}
+{{end}}
+
+{{define "chain"}}
+<div class="chain">
+<div>{{.Method}} {{.Path}} → {{.Status}} in {{ms .Duration}} <code>{{.Request}}</code></div>
+<div>  ├ workspace   {{short .Workspace}}</div>
+<div>  ├ authorized  <span class="muted">single implicit editor role at v0.1.0; roles and capability
+    certificates arrive at 0.2.0 (DESIGN.md §9, ROADMAP)</span></div>
+{{if .Ops}}{{range .Ops}}
+<div>  ├ committed   op <code>{{.Short}}</code> kind={{.Kind}} seq={{.Seq}} hlc={{hlc .HLC}} {{if .Applied}}applied{{else}}<span class="note">quarantined</span>{{end}}</div>
+{{end}}{{else}}
+<div>  ├ committed   <span class="note">no operation attributed to this request</span></div>
+{{end}}
+{{range .Notices}}
+<div>  ├ notified    {{.Topic}} entities=[{{range .Entities}}{{short .}} {{end}}] fields=[{{join .Fields}}]</div>
+{{end}}
+{{if .Effects}}{{range .Effects}}
+<div>  ├ effects     {{.Effect}} {{.State}} attempts={{.Attempts}}{{with .LastError}} <span class="bad">{{.}}</span>{{end}}</div>
+{{end}}{{else}}
+<div>  ├ effects     <span class="muted">none queued</span></div>
+{{end}}
+<div>  └ echo        {{if .Echo}}{{.Echo}}{{if eq .Echo "suppress"}} <span class="muted">— this response rendered committed state, so the bridge held its own event (§11.3)</span>{{end}}{{else}}<span class="note">no verdict on the response</span>{{end}}</div>
+{{range .Notes}}<div class="note">     ! {{.}}</div>{{end}}
+</div>
+{{end}}
+
+{{/*
+  Vocabulary. The frozen wire strings and which of them this build reduces —
+  which is what makes "this build does not implement data.purge yet" a visible
+  fact rather than something inferred from a quarantine count (§10.2, 0.1-a).
+*/}}
+{{define "panel-vocabulary"}}
+<h2>wire vocabulary <span class="muted">frozen at {{.Process.VocabularyFrozenAt}}</span></h2>
+<table>
+  <tr><th>kind</th><th>reduced by this build</th><th>mechanism arrives</th></tr>
+  {{range .Process.Vocabulary}}
+  <tr><td>{{.Kind}}</td>
+      <td>{{if .Implemented}}<span class="ok">yes</span>{{else}}no — verified, stored, forwarded, not reduced{{end}}</td>
+      <td>{{.Milestone}}</td></tr>
+  {{end}}
+</table>
+<p class="muted">every kind this build can name: {{join .Process.KnownKinds}}</p>
+{{end}}

@@ -33,6 +33,15 @@ func (a *appImpl) buildHandler() http.Handler {
 	// needed.
 	mux.Handle("/_allons/", a.internalRoutes())
 
+	// The developer inspector (DESIGN.md §14.5), mounted at /_allons/dev behind
+	// the `dev`/`allons_dev` build tag. Its patterns are more specific than
+	// "/_allons/", so ServeMux prefers them and neither registration needs to
+	// know about the other. In a release build newDevKit is a struct with no
+	// members, mount installs a handler that says the inspector was compiled out,
+	// and trace is the identity wrapper — see inspector_release.go.
+	dev := a.newDevKit()
+	dev.mount(mux)
+
 	if a.cfg.Assets != nil {
 		if sub, err := fs.Sub(a.cfg.Assets, "assets"); err == nil {
 			mux.Handle("/static/", http.StripPrefix("/static/", http.FileServerFS(sub)))
@@ -47,6 +56,11 @@ func (a *appImpl) buildHandler() http.Handler {
 	return chain(mux,
 		a.withApp,
 		requestIDMW,
+		// Immediately inside requestIDMW, because the correlation chain is keyed
+		// on the id that middleware sets — and outside everything else, so a
+		// panic or a refused write is still a recorded request rather than a gap
+		// in the record. It is the identity wrapper in a release build.
+		dev.trace,
 		recoverMW(a.log),
 		slogRequestMW(a.log),
 		a.readOnlyGuard,
