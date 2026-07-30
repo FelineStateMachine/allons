@@ -36,30 +36,44 @@ type advice struct {
 // just wrote. It never returns an error: being unable to check is itself only
 // worth a sentence.
 func toolchainAdvice() []advice {
-	var out []advice
+	_, _, adv := goToolchain()
+	if adv == nil {
+		return nil
+	}
+	return []advice{*adv}
+}
 
+// goToolchain reports the Go toolchain on PATH: where it is, which version it
+// is, and the one piece of advice explaining why it is unusable when it is.
+//
+// One function with two callers, because the two disagree about severity and must
+// not disagree about the facts. `allons new` prints this as advice and writes the
+// project anyway; `allons doctor` reports it as a failed check and everything
+// below it as unavailable, since without a toolchain there is nothing left to ask
+// (DESIGN.md §17).
+func goToolchain() (path, version string, adv *advice) {
 	path, err := exec.LookPath("go")
 	if err != nil {
-		return append(out, advice{
+		return "", "", &advice{
 			Cause:  "no Go toolchain on PATH",
 			Action: "Install Go " + minGo + " or newer from https://go.dev/dl, then run `allons dev`.",
-		})
+		}
 	}
 
-	ver, err := goVersion(path)
+	version, err = goVersion(path)
 	if err != nil {
-		return append(out, advice{
+		return path, "", &advice{
 			Cause:  fmt.Sprintf("cannot read the Go version from %s: %v", path, err),
 			Action: "Check that `go version` runs, then run `allons dev`.",
-		})
+		}
 	}
-	if olderThan(ver, minGo) {
-		out = append(out, advice{
-			Cause:  fmt.Sprintf("Go %s is older than the %s this project declares", ver, minGo),
+	if olderThan(version, minGo) {
+		return path, version, &advice{
+			Cause:  fmt.Sprintf("Go %s is older than the %s this project declares", version, minGo),
 			Action: "Install Go " + minGo + " or newer from https://go.dev/dl.",
-		})
+		}
 	}
-	return out
+	return path, version, nil
 }
 
 // goVersion returns the "1.25.0"-shaped version of the toolchain at path.

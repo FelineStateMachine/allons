@@ -32,13 +32,6 @@ func pendingCommands() []pending {
 			Arrives: "the inspector at v0.1.0",
 		},
 		{
-			Name:    "doctor",
-			Summary: "toolchain, native libraries, loopback dial, DB integrity",
-			// Its central check is a live loopback iroh connection, which is
-			// the transport itself (ROADMAP 0.1-b/c).
-			Arrives: "the iroh transport at v0.1.0",
-		},
-		{
 			Name:    "test",
 			Summary: "go test plus a generated convergence smoke test",
 			// The smoke test is a convergence check, which needs the

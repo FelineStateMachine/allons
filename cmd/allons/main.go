@@ -68,6 +68,7 @@ func commands() []*command {
 		{Name: "protocol-check", Summary: "classify each schema change against released peers", Run: cmdProtocolCheck},
 		{Name: "check", Summary: "generation freshness, go vet, go test", Run: cmdCheck},
 		{Name: "dev", Summary: "regenerate on save and run the app", Run: cmdDev},
+		{Name: "doctor", Summary: "toolchain, native libraries, loopback dial, database integrity", Run: cmdDoctor},
 		{Name: "version", Summary: "print the version", Run: cmdVersion},
 	}
 	return append(cmds, stubs()...)

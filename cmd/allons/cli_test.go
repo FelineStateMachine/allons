@@ -210,7 +210,7 @@ func TestExitCodes(t *testing.T) {
 	}{
 		{"no arguments", project, nil, exitUsage},
 		{"unknown command", project, []string{"nonesuch"}, exitUsage},
-		{"unimplemented command", project, []string{"doctor"}, exitUsage},
+		{"unimplemented command", project, []string{"compact"}, exitUsage},
 		{"missing argument", project, []string{"new"}, exitUsage},
 		{"unknown flag", project, []string{"generate", "--nonesuch"}, exitUsage},
 		{"outside a project", t.TempDir(), []string{"generate"}, exitUsage},
@@ -264,6 +264,8 @@ func TestJSONCarriesStableKeys(t *testing.T) {
 		{"protocol-check", []string{"protocol-check", "--json"}, []string{"event", "changes", "forbidden"}},
 		{"protocol-check --vocabulary", []string{"protocol-check", "--vocabulary", "--json"},
 			[]string{"event", "kinds", "features", "reserved", "verbs", "frozen_at"}},
+		{"doctor", []string{"doctor", "--json"},
+			[]string{"event", "ok", "exit", "platform", "checks"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -499,9 +501,9 @@ func writeManifestJSON(t *testing.T, root, body string) {
 // getting a bare sentence back on stderr breaks its parse.
 func TestStubsHonourJSON(t *testing.T) {
 	t.Parallel()
-	res := cli(t, t.TempDir(), "doctor", "--json")
+	res := cli(t, t.TempDir(), "compact", "--json")
 	obj := firstJSON(t, res.Out)
-	if obj["event"] != "not_implemented" || obj["command"] != "doctor" {
+	if obj["event"] != "not_implemented" || obj["command"] != "compact" {
 		t.Errorf("unexpected object: %v", obj)
 	}
 	if res.Code != exitUsage {
