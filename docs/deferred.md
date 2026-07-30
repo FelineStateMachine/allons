@@ -426,3 +426,44 @@ Harmless while every dataset is small. It becomes a Gate A concern rather than a
 convenience the moment one is not, because a missing index on a composed query is
 silent and slow rather than wrong — the failure mode nothing reports and everybody
 feels.
+
+---
+
+## `local` builds no transport and no engine, so nothing in the product can pair
+
+**Found at** 0.1-e, implementing pairing by ticket.
+**Must be resolved by** 0.2.0, and realistically before any design partner runs
+0.1.0 — ROADMAP's exit criterion for v0.1.0 is a partner using a real tool across
+three of their own devices, which this blocks outright.
+
+Every piece of pairing exists and is tested. `local/pairing` mints and parses an
+offer, `(*sync.Engine).AddPeer` turns its ticket into a peer, and
+`local/sync/pair_iroh_test.go` drives the whole path over two real iroh endpoints
+and asserts that the two replicas converge.
+
+What does not exist is the wiring in `local`. `App` holds no
+`transport.Transport`: `App.Start` still starts only the effect dispatchers, no
+endpoint key is loaded from `keys/endpoint.key` (§9.1 names the file and nothing
+writes it), there is no production `sync.Log` adapter over a workspace — the one
+in `local/sync/replica_test.go` says in its own comment that the real one "belongs
+in `local`, alongside the wiring that constructs the Engine" — and
+`(*Workspace).Sync() *sync.Engine`, which §3.6 specifies and §3.1 lists, is not
+declared at all.
+
+So an application at this commit can pair only by constructing an engine itself,
+which means reimplementing the adapter and the endpoint key in application code.
+Two visible consequences: `App.Status()` reports `Network: offline` and
+`Replication: isolated` by construction rather than by measurement, and
+`allons pair` can check an offer but not redeem one.
+
+That last one stays true after the wiring lands, for a different and structural
+reason: one generic `allons` binary has never seen an application's generated
+`local.Schema`, so it cannot open a workspace, and §14.5's inspector is read-only
+by §3.2a — there is no route through which a CLI could ask a running replica to
+add a peer. Redemption belongs in the application, which is where `DESIGN.md` §4.5
+puts it. `cmd/allons/pair.go` says so in its own comment so that nobody files it
+as a gap twice.
+
+Harmless only in the sense that nothing is wrong: no code is half-wired and no
+data is at risk. It is a missing seam rather than a defect, and it is the last
+thing between 0.1.0's parts and 0.1.0's promise.

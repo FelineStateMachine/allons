@@ -32,8 +32,9 @@ deprecation cycle.
 10. [Writing a handler](#10-writing-a-handler)
 11. [Testing](#11-testing)
 12. [Reading status](#12-reading-status)
-13. [Exit codes and `--json`](#13-exit-codes-and---json)
-14. [What you will hit](#14-what-you-will-hit)
+13. [Pairing a second device](#13-pairing-a-second-device)
+14. [Exit codes and `--json`](#14-exit-codes-and---json)
+15. [What you will hit](#15-what-you-will-hit)
 
 ---
 
@@ -59,6 +60,20 @@ schema misread.
 `projections/`, `effects/`, `views/` — and nothing else. Watching the whole tree
 would rebuild on every write to `gen/`, which regeneration itself performs.
 
+It prints one line when the application answers, and that is the only line you
+get while things work:
+
+```console
+ready · http://localhost:34117 · 1 replica (alice) · inspector /_allons/dev
+```
+
+The port is real. A dev build binds it on `127.0.0.1` — loopback only, never
+`0.0.0.0` — and records the address in `<data-dir>/inspector.url`, which is how
+`allons inspect` finds a running replica. A release build binds nothing and
+writes nothing: the listener is compiled out along with the inspector, so a
+shipped application has no port for anything to reach. Open the URL in a browser
+and you get the real application, served by the same handler the window uses.
+
 **What goes wrong**
 
 - *`allons generate` seems to hang the first time.* It is compiling `sqlc`,
@@ -68,9 +83,11 @@ would rebuild on every write to `gen/`, which regeneration itself performs.
   built in memory and swapped in only for files whose bytes changed, so the
   previously generated code and the running application survive. `dev` prints
   the diagnostic and waits for the next save. It does not exit.
-- *`dev` says nothing about a URL.* Correct at this milestone. The port is
-  reserved but the asset server is in-process, so nothing accepts a connection
-  and the ready line refuses to claim one. The framework binds it from v0.1.0.
+- *No ready line appears.* The line prints only once something accepts a
+  connection on the reserved port, so its absence means nothing bound it: a
+  binary built without the `dev` tag, a link failure, or a port already held —
+  which the framework refuses with the port and the fix on the child's stderr
+  rather than starting on a port it does not own.
 - *`dev` cannot open a window in this checkout.* Wails 2.13's macOS frontend
   references `UTType` without linking *UniformTypeIdentifiers*, so the link
   fails with `_OBJC_CLASS_$_UTType` undefined — with `-tags dev` and with
@@ -839,7 +856,97 @@ otherwise, spelled as they are everywhere else: `--replica`, `--workspace`,
 
 ---
 
-## 13. Exit codes and `--json`
+## 13. Pairing a second device
+
+A second device joins by **pairing offer**: one pasteable string carrying the
+workspace to replicate, a transport ticket saying where to reach a device that
+already holds it, and an expiry. `local/pairing` mints and parses them, and
+`(*sync.Engine).AddPeer` is the one call that redeems one.
+
+```go
+// On the device that already has the workspace.
+ticket, err := app.Transport().Ticket(ctx)          // where this device is reachable
+offer, err := pairing.Mint(workspaceID, ticket, pairing.Options{
+	Name:     "Notes",                              // shown to the joining device
+	Lifetime: pairing.DefaultLifetime,              // 24h; a week is the ceiling
+})
+show(offer.Encode())                                // allons-pair:v1:…
+
+// On the joining device.
+offer, err := pairing.Parse(pasted)
+err = pairing.Redeem(ctx, ws.Sync(), offer, ws.ID(), time.Now())
+```
+
+Read this part before you use it, because the version you are holding protects
+less than the version that is designed:
+
+**An offer is a bearer token, and it cannot be revoked at v0.1.0.** Anyone
+holding the string joins, and once a device has joined there is no way to remove
+it. Membership is a set of replicated `auth.*` operations (§9.2 of `DESIGN.md`)
+and every one of their reducers arrives at 0.2.0 — so joining emits no operation,
+leaves no membership record, and `auth.revoke` would be quarantined by every
+build in the field. A local refusal to connect would be worse than nothing: the
+device keeps its complete copy and reaches the workspace through any third peer.
+The only remedy at this release is to stop using that workspace.
+
+**There are no roles.** Every device that pairs is an editor and may write
+anything except framework vocabulary, which `Tx.Emit` refuses outright. That is
+the whole of "single implicit editor role".
+
+**The workspace id is access-bearing.** The handshake proves that a peer holds
+the replica key it claims and that it names *this* workspace; the membership
+check is the part that arrives at 0.2.0. So knowing a workspace id and reaching a
+device that holds it is currently enough to replicate it.
+
+**The expiry stops a stale link being followed, and nothing more.** It is checked
+when an offer is redeemed, by this build, as a convention. The endpoint the
+ticket names is the device's persistent one, so anyone who kept the string can
+extract the address and dial anyway. Single-use is not enforceable without an
+online authority (§9.5), so an offer works as many times as it is pasted, until
+it expires.
+
+Before you act on a string somebody sent you, run it through `allons pair`, which
+reads it, judges it, and — with `--dial` — checks whether that device still
+answers:
+
+<!-- verify run 1 -- pair allons-pair:v1:ae72cau4iqaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabiz2abavnotubzmbjdxutbspxgaaaaaz6hhic2aaabkon52gk4yah5xg6zdfmfywcy3emvtgo2djnjvwy3lon5yhc4ttor2xm53ypf5demzugu3doylcmnsgkzthnbuwu23mnvxg64drojzxi5lwo54hs6q63a2c4zscxaza -->
+```console
+$ allons pair allons-pair:v1:ae72cau4iqaaaaaa…
+pair · offer um5aaqi · workspace 3fa1029c · "Notes" · EXPIRED
+  expires      expired 42h13m5s ago, at 2026-07-01T09:00:00Z — this offer
+               will not be redeemed by this build
+  fingerprint  l2zbkaxk
+  endpoint     e4a1b7c2 · relay https://euw1-1.relay.iroh.network. · 2 direct addresses
+  grants       full read and write on this workspace — every operation, past
+               and future. There are no roles at v0.1.0, so a joining device
+               is an editor by construction (ROADMAP 0.1-e).
+  records      nothing. Joining emits no operation, because the auth.enroll
+               and auth.grant reducers arrive at v0.2.0, so there is no
+               membership record and no way to revoke a device that redeemed
+               this (DESIGN.md §9.2, §9.5).
+  this device  does not hold this workspace yet, so redeeming would start it
+               from an empty log
+advice · a pairing offer is a bearer token: anyone holding this string joins the workspace
+  Treat it like a password. It cannot be revoked at v0.1.0, and a device that
+  redeems it keeps full access even after the offer expires.
+```
+
+An expired offer, an unreadable one, and one whose device does not answer are all
+exit 1 — the command ran and the answer is no. The `endpoint` row needs a build
+with networking, because only the transport that minted a ticket parses it; a
+build without the native transport says so instead of guessing. The §17.1
+targeting flags select which replica the `this device` row compares against.
+
+`allons pair` **cannot mint or redeem**, and that is structural rather than
+missing plumbing: one generic `allons` binary has never seen your generated
+`local.Schema`, so it cannot open a workspace or own a sync engine for one — the
+same reason `allons inspect` is an HTTP client of your running application. Both
+halves of pairing belong in the application, which is also where `DESIGN.md` §4.5
+puts them.
+
+---
+
+## 14. Exit codes and `--json`
 
 | | Meaning | Typical cause |
 |---|---|---|
@@ -869,15 +976,23 @@ silently treated as consent — a CI job that means it passes the flag.
 
 ---
 
-## 14. What you will hit
+## 15. What you will hit
 
 Ordered by how likely it is to cost you an afternoon. Milestones are from
 `ROADMAP.md`; the correctness items live in `docs/deferred.md`, which names
 every knowingly-incomplete thing and the milestone that must resolve it.
 
-**No sync, of any kind.** No transport, no pairing, no two devices. The
-repository has the vocabulary frozen and the simulator green; the real network
-is 0.1-b, protocol hardening is 0.1-d, and pairing is 0.1-e.
+**Sync works and nothing in `local` starts it.** The transport is real (0.1-b),
+the protocol is hardened (0.1-d), and pairing by ticket converges two replicas
+over iroh in a test (0.1-e) — but `local.App` opens no endpoint and
+`Workspace.Sync()` does not exist yet, so an application cannot pair without
+constructing a `sync.Engine` itself. That wiring is the next thing to land; see
+`docs/deferred.md`.
+
+**Two devices are unverified.** Gate B's check 1 — an in-process loopback dial —
+passes. Checks 2 and 3, two machines on a LAN and two across NATs, have not been
+run at all, because they need hardware this repository does not have. Everything
+green about pairing is green on one machine. See `docs/gate-b.md` §5.
 
 **No window in this checkout without one environment variable.** Wails 2.13
 does not link `UTType` against the current macOS SDK, under any build tag.

@@ -81,6 +81,7 @@ func commands() []*command {
 		{Name: "doctor", Summary: "toolchain, native libraries, loopback dial, database integrity", Run: cmdDoctor},
 		{Name: "inspect", Summary: "endpoint, peers, heads, pending, conflicts", Run: cmdInspect},
 		{Name: "explain", Summary: "the correlation chain for a request id or an op id", Run: cmdExplain},
+		{Name: "pair", Summary: "check a pairing offer: what it grants, when it expires, whether the device answers", Run: cmdPair},
 		{Name: "version", Summary: "print the version", Run: cmdVersion},
 	}
 	return append(cmds, stubs()...)

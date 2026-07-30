@@ -292,10 +292,16 @@ func (o *Options) withDefaults() {
 //
 // LEFT FOR whoever owns the transport interface: this method belongs on
 // transport.Transport itself, and moving it is a change to that interface's API
-// rather than to this package's. It waits for the iroh implementation to land so
-// there are two implementations to keep the shape honest. Until then an engine
-// given a transport that cannot resolve tickets reports it rather than guessing
-// at a format.
+// rather than to this package's.
+//
+// As of 0.1-e all three implementations satisfy it — iroh, localtest's simulator,
+// and this package's test stub — so the shape has the two independent witnesses
+// the promotion was waiting for. What still argues for the assertion is that
+// AddPeer is not the only way to reach a peer: AddPeerAddr exists for a transport
+// whose tickets this build cannot parse, and folding ResolveTicket into the
+// interface would make that case a compile error instead of a reported one. Until
+// somebody needs it there, an engine given a transport that cannot resolve
+// tickets reports it rather than guessing at a format.
 type TicketResolver interface {
 	// ResolveTicket turns a ticket into a dialable address.
 	ResolveTicket(ctx context.Context, t transport.Ticket) (transport.Addr, error)

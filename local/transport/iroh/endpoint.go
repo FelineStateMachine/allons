@@ -275,6 +275,22 @@ func ParseTicket(t transport.Ticket) (transport.Addr, error) {
 	return out, nil
 }
 
+// ResolveTicket turns a ticket into a dialable address, which is what makes
+// `(*sync.Engine).AddPeer` work against this transport: an engine asks the
+// transport it was given to parse a ticket, because only the transport that
+// minted one knows its shape (DESIGN.md §9.5).
+//
+// It is a method as well as [ParseTicket] being a function, and both spellings
+// earn their keep. Pairing has a ticket *before* it has an endpoint — the CLI
+// decodes an offer it may never dial — so the package-level function has to
+// exist. The method is what a caller holding only a [transport.Transport] can
+// reach, and without it `AddPeer` fails at run time on the one path pairing
+// depends on, with an error about ticket resolution rather than anything a user
+// did (ROADMAP 0.1-e).
+func (e *endpoint) ResolveTicket(_ context.Context, t transport.Ticket) (transport.Addr, error) {
+	return ParseTicket(t)
+}
+
 // Available reports whether this build can open an endpoint.
 func Available() bool { return true }
 

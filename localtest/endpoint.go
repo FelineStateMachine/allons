@@ -60,6 +60,17 @@ func ParseTicket(t transport.Ticket) (transport.Addr, error) {
 	return transport.Addr{Endpoint: id}, nil
 }
 
+// ResolveTicket turns a ticket into a dialable address, which is what lets
+// `(*sync.Engine).AddPeer` be exercised against the simulator as well as against
+// the real transport (DESIGN.md §9.5, ROADMAP 0.1-e).
+//
+// Having both implementations answer this is the point: pairing is one call on
+// the engine, and a simulator that could not resolve a ticket would leave that
+// call testable only where the fault matrix is expensive.
+func (e *endpoint) ResolveTicket(_ context.Context, t transport.Ticket) (transport.Addr, error) {
+	return ParseTicket(t)
+}
+
 // Dial opens a connection to a peer.
 //
 // Establishment is synchronous, and deliberately so: Dial is the one call that
