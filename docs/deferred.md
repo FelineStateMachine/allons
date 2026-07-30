@@ -85,8 +85,10 @@ from arrival order will be wrong after a peer comes back".
 ## Remote apply recomputes state projections in full — quadratic
 
 **Found at** 0.0.3, and **measured at 0.0.4**, which changed its severity.
-**Must be resolved by** 0.1-d at the latest. It blocks DESIGN.md §18 phase 4's
-exit criterion outright.
+**Was assigned to** 0.1-d, which could not close it and made it worse; see the
+note at the end. **Must now be resolved by 0.1.0**, before the first real
+networked catch-up ships. It blocks DESIGN.md §18 phase 4's exit criterion
+outright.
 
 A `StateProjection` gets the entities a transaction touched so it can refresh
 incrementally. A locally authored commit supplies them through `tx.Notify`. An
@@ -123,20 +125,108 @@ already exists and is tested to agree with the incremental path, so the machiner
 is there — it trades a stale read model during catch-up for a linear one, which
 is very likely the better trade for a cold join.
 
+**Why 0.1-d did not close it, and made it worse.** The fix is a change to the
+`Reducer` contract, which lives in `local` — every reducer, and the generator
+that writes them. 0.1-d owned `local/sync` and `local/wire`, and neither the
+contract change nor the interim mitigation can be reached from the protocol side:
+`sync.Log` deliberately cannot see a projection, and giving it a "this is a
+catch-up, skip them" flag would be designing another package's mitigation through
+a keyhole.
+
+What 0.1-d *did* change is the batch size, and it cuts the wrong way here. The
+receiver now applies in transactions of 64 operations instead of 256
+(`sync.DefaultMaxApplyBatch`, from `docs/gate-a.md` §7). A state projection
+recomputes once per transaction and its cost is a function of table size, not of
+batch size — so the per-operation projection cost is now **four times** what
+gate-a §4.4 measured. Storage got 16% faster and this got 4x slower, on the same
+change, because the two costs are paid per batch and per operation respectively.
+
+That is not an argument for putting the batch back: 256 was measured as worse on
+both of storage's own axes, and a read-model defect should not be paid for with a
+write-lock hold that makes keystrokes wait. It is an argument that the two land
+together. Whoever fixes the `Reducer` contract should re-run
+`BenchmarkGateAProjections` at both batch sizes, because the interaction is now
+part of the answer.
+
 ---
 
-## HELLO's channel binding carries no nonce
+## A persistent peer block does not survive a restart
 
-**Found at** 0.0.4.
-**Must be resolved by** 0.1-d (protocol hardening).
+**Found at** 0.1-d, implementing the strike system.
+**Must be resolved by** 0.2.0, which is where a peer first has a durable
+identity worth remembering across runs.
 
-§8.1's binding is `BLAKE3(local_endpoint ‖ remote_endpoint ‖ nonce)`. The
-implementation omits the nonce, because exchanging one needs a round trip that
-the simultaneous-HELLO shape in §8.3 does not have.
+§8.4 asks for two limits and this file is about the second: "3 strikes ⇒ close +
+15 min quarantine of that EndpointId; 10 strikes across sessions ⇒ **persistent
+block requiring user action**". Both are implemented and both are in memory, so a
+restart forgives a blocked endpoint and it starts again at zero.
 
-The residual risk is that a proof is replayable between the *same* endpoint
-pair. It is bounded by the transport already authenticating the connection, so
-an attacker who could replay it could also just relay the original. Worth
-closing properly when the handshake is hardened, and worth not forgetting,
-because "the binding is nonced" is the sort of thing a later reader will assume
-from the design document rather than check.
+The quarantine is fine in memory — it is fifteen minutes and a restart is a
+plausible reason to give a peer another chance. The block is not: "persistent"
+is the word §8.4 uses, and a block that clears itself when the application is
+relaunched is exactly the wrong shape, because a desktop application is relaunched
+constantly and the abuse it defends against is a reconnect loop that costs a
+handshake every time.
+
+The reason it is not fixed is a missing table, not a missing decision.
+DESIGN.md §6.1 has no row for peer misbehaviour, and `sync` cannot add one: the
+`Log` interface deliberately cannot create rows, which is what keeps the engine
+from being able to write history. So the fix is a framework table (`peer_strikes`,
+keyed by endpoint, holding the count and the block) plus two more methods on the
+seam — and it wants doing next to the membership work at 0.2.0, where the
+inspector's peers panel gains the "allow this device again" control that the
+block's "user action" refers to.
+
+Harmless until then because nothing is exposed to hostile peers yet: at 0.1.0 a
+peer had to be handed a ticket by a human to reach us at all.
+
+---
+
+## Frame compression is refused rather than bounded
+
+**Found at** 0.1-d.
+**Must be resolved by** whichever release first wants `zstd` on the wire —
+realistically 0.3.0, when attachments make frame size matter.
+
+§8.4 requires that decompression be "bounded by an absolute output cap *and* a
+ratio cap (100:1), enforced by a limited reader — never by trusting a declared
+size". There is no decompressor in the tree at all, so there is nothing to bound,
+and `zstd` is frozen vocabulary that a build could nonetheless advertise.
+
+So `sync.New` refuses to advertise it. That is deliberately not the same as
+ignoring it: a feature's *absence* has a defined behaviour under §10.1 ("no zstd
+⇒ send uncompressed"), and its false presence has none — advertising it invites
+a peer to send frames this build cannot decode, let alone bound. Refusing to
+advertise keeps the negotiation honest and removes the resource-exhaustion
+surface entirely, which is a better position than an unbounded decompressor and
+a worse one than a bounded compressor.
+
+When it lands, the bound is the interesting half and it must be written first:
+the ratio cap is what stops a 1 KiB frame from becoming a gigabyte, and it can
+only be enforced by counting output bytes as they are produced. A decompressor
+that allocates from a declared size has already lost before the cap is checked.
+
+---
+
+## `MaxQuarantineBytes` is not enforced
+
+**Found at** 0.1-d, implementing §8.4's limits.
+**Must be resolved by** 0.2.0, when `policy.limits` makes the hard caps above it
+real.
+
+§16.1a's escalation ends: "Only when quarantine itself exceeds
+`MaxQuarantineBytes` do ops get rejected outright, with strikes." The ceiling is
+in `local.Limits` at 1 GiB and nothing consults it.
+
+It cannot be consulted from the protocol side, which is where the strike would be
+issued: `sync` has no idea how many bytes of unapplied operations the store holds,
+and asking would mean a new method on the `Log` seam whose only caller would be a
+limit whose lower layers — the replicated `WorkspaceLimits` of §16.1a — do not
+exist yet. Adding the reporting method before the policy that makes it meaningful
+would be a limit enforced against a number nobody can set.
+
+Harmless at 0.1.0 because quarantine only fills from a *newer* peer's operations
+(§10.2), which means a mixed-version mesh in the window before an upgrade — bounded
+by how much a design partner authors in that window, not by anything an attacker
+chooses. It stops being harmless as soon as an unauthorized peer can make us store
+something, which is 0.2.0's territory exactly.

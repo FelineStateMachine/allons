@@ -41,7 +41,12 @@ func sample() []Message {
 			ProtocolVersion: 1,
 			MaxFrame:        1 << 20,
 			Features:        []string{FeatureZstd},
+			SessionProof:    bytes.Repeat([]byte{19}, 64),
 		},
+		// A refusal carries no session proof, and must round-trip without
+		// growing one: the accepted and refused shapes of this message differ,
+		// and a decoder that invented an empty proof would make "unproven" and
+		// "proved nothing" the same value.
 		&HelloAck{Accepted: false, Code: 3, Reason: "schema hash mismatch"},
 		&Want{
 			Ranges: []Range{

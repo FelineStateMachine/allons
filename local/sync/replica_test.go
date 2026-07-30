@@ -5,11 +5,13 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"database/sql"
+	"errors"
 	"io"
 	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -237,10 +239,17 @@ type wsLog struct {
 	ws   *local.Workspace
 	desc sync.Descriptor
 
-	// beforeApply, when set, runs before every batch reaches the workspace. It
-	// is how the durability test proves that no ACK precedes an fsync: hold
-	// the batch here and the peer must stay silent.
-	beforeApply func()
+	// acks counts acknowledgements received from peers.
+	acks atomic.Int64
+
+	// beforeApply, when set, runs before every batch reaches the workspace,
+	// with the batch it is about to apply.
+	//
+	// It is how two tests observe things that are otherwise invisible: the
+	// durability test holds the batch here and asserts the peer stays silent,
+	// and the apply-batch test records the sizes it is handed, which is the only
+	// place the receiver's transaction size is observable at all.
+	beforeApply func([]oplog.Envelope)
 }
 
 func (l *wsLog) Descriptor(context.Context) (sync.Descriptor, error) { return l.desc, nil }
@@ -304,27 +313,50 @@ func (l *wsLog) Range(ctx context.Context, replica oplog.ReplicaID, from, to uin
 	return out, rows.Err()
 }
 
-func (l *wsLog) Apply(ctx context.Context, envs []oplog.Envelope) error {
+func (l *wsLog) Apply(ctx context.Context, envs []oplog.Envelope) (sync.ApplyReport, error) {
 	if l.beforeApply != nil {
-		l.beforeApply()
+		l.beforeApply(envs)
 	}
 	// ApplyBatch, not a loop over Apply: one transaction for the batch is the
 	// difference between seconds and hours for a peer that has been offline for
 	// a month, and it is the same pipeline either way (local/batch.go).
 	//
 	// A per-operation rejection is not returned as an error, and must not be:
-	// letting one bad envelope among 256 tear the session down would hand any
-	// member a cheap denial of service. Those reasons are what strike
-	// accounting reads at v0.1-d (DESIGN.md §8.4).
+	// letting one bad envelope among a batch tear the session down would hand any
+	// member a cheap denial of service. The reasons come back in the report
+	// instead, which is what the engine's strike accounting reads
+	// (DESIGN.md §8.4).
 	res, err := l.ws.ApplyBatch(ctx, envs)
-	if err != nil {
-		return err
+	report := sync.ApplyReport{
+		Applied:        res.Applied,
+		AlreadyApplied: res.AlreadyApplied,
+		Quarantined:    res.Quarantined,
 	}
-	_ = res.Rejected
-	return nil
+	for _, e := range res.Errors {
+		report.Rejected = append(report.Rejected, rejectCode(e))
+	}
+	return report, err
+}
+
+// rejectCode extracts the stable reason code from a per-operation rejection.
+//
+// The engine reacts to the code and not to the message, because the message is
+// for a human and the code is what decides whether a peer earns a strike
+// (DESIGN.md §8.4, §14.2). An error that carries no RejectError is not one
+// operation's fault, so it gets no code and no strike.
+func rejectCode(err error) string {
+	var re *local.RejectError
+	if errors.As(err, &re) {
+		return string(re.Reason)
+	}
+	return ""
 }
 
 func (l *wsLog) RecordAck(ctx context.Context, peer oplog.ReplicaID, durable []sync.Head) error {
+	// Counted because DESIGN.md §8.3's ACK rate limit is a claim about *how many*
+	// acknowledgements cross, and the only place that is observable is where they
+	// land.
+	l.acks.Add(1)
 	if len(durable) == 0 {
 		return nil
 	}

@@ -2,12 +2,10 @@ package sync
 
 import (
 	"bytes"
-	"crypto/ed25519"
 	"strings"
 	"testing"
 
 	"github.com/FelineStateMachine/allons/local/oplog"
-	"github.com/FelineStateMachine/allons/local/transport"
 	"github.com/FelineStateMachine/allons/local/wire"
 )
 
@@ -88,173 +86,14 @@ func TestWantRangesAskForNothingWhenLevel(t *testing.T) {
 	}
 }
 
-// ── negotiation ─────────────────────────────────────────────────────────────
-
-func testHello(t *testing.T, mutate func(*wire.Hello)) (localHello, *wire.Hello) {
-	t.Helper()
-
-	pub, priv, err := ed25519.GenerateKey(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var us, them transport.EndpointID
-	us[0], them[0] = 'a', 'b'
-
-	local := localHello{
-		desc: Descriptor{
-			WorkspaceID:       oplog.WorkspaceID{9},
-			SchemaVersion:     4,
-			SchemaMinReadable: 2,
-			SchemaHash:        [32]byte{7},
-		},
-		maxFrame: wire.MaxFrame,
-		features: []string{wire.FeatureBlobs, wire.FeatureZstd},
-		binding:  channelBinding(them, us),
-	}
-
-	remoteBinding := channelBinding(them, us)
-	h := &wire.Hello{
-		WorkspaceID:     [32]byte(local.desc.WorkspaceID),
-		ChannelBinding:  remoteBinding[:],
-		Proof:           helloProof(priv, remoteBinding),
-		ProtocolVersion: wire.Version,
-		ProtocolMin:     wire.VersionMin,
-		SchemaVersion:   4,
-		SchemaMinRead:   2,
-		SchemaHash:      local.desc.SchemaHash[:],
-		Features:        []string{wire.FeatureZstd, wire.FeatureSnapshots},
-		MaxFrame:        64 << 10,
-		ReplicaClass:    wire.ReplicaClassFull,
-	}
-	copy(h.ReplicaID[:], pub)
-	if mutate != nil {
-		mutate(h)
-	}
-	return local, h
-}
-
-func TestNegotiateAcceptsAMatchingPeer(t *testing.T) {
-	local, remote := testHello(t, nil)
-	n, ack := negotiate(local, remote)
-	if !ack.Accepted {
-		t.Fatalf("handshake refused: %s", ack.Reason)
-	}
-	if n.MaxFrame != 64<<10 {
-		t.Errorf("max_frame = %d, want the smaller of the two", n.MaxFrame)
-	}
-	if len(n.Features) != 1 || n.Features[0] != wire.FeatureZstd {
-		t.Errorf("features = %v, want the intersection", n.Features)
-	}
-	if n.Degraded || n.RefuseTheirOps {
-		t.Error("equal schema versions are neither degraded nor unreadable")
-	}
-}
-
-// The proof ties the workspace identity to *this* connection. A hello whose
-// proof was produced for another one is not a hello for us.
-func TestNegotiateRefusesAProofForAnotherConnection(t *testing.T) {
-	local, remote := testHello(t, nil)
-	local.binding[0] ^= 0xff
-
-	_, ack := negotiate(local, remote)
-	if ack.Accepted {
-		t.Fatal("a proof over the wrong binding was accepted")
-	}
-	if ack.Code != transport.CloseBadProof {
-		t.Errorf("code = %d, want CloseBadProof", ack.Code)
-	}
-}
-
-func TestNegotiateRefusesAnotherWorkspace(t *testing.T) {
-	local, remote := testHello(t, func(h *wire.Hello) { h.WorkspaceID[1] = 0xff })
-	_, ack := negotiate(local, remote)
-	if ack.Accepted || ack.Code != transport.CloseNotAMember {
-		t.Fatalf("accepted=%v code=%d, want a NotAMember refusal", ack.Accepted, ack.Code)
-	}
-}
-
-// Equal schema version with a different hash means somebody shipped edited
-// generator output. Two of those diverge while reporting success, so it is the
-// one hard reject in DESIGN.md §10.2.
-func TestNegotiateHardRejectsASchemaHashMismatch(t *testing.T) {
-	local, remote := testHello(t, func(h *wire.Hello) {
-		hash := make([]byte, 32)
-		hash[0] = 0xaa
-		h.SchemaHash = hash
-	})
-	_, ack := negotiate(local, remote)
-	if ack.Accepted || ack.Code != transport.CloseSchemaHashMismatch {
-		t.Fatalf("accepted=%v code=%d, want a SchemaHashMismatch refusal", ack.Accepted, ack.Code)
-	}
-}
-
-// A newer peer is quarantined and forwarded, not refused: an old peer is still
-// a useful relay (DESIGN.md §10.2).
-func TestNegotiateAcceptsANewerSchemaAsDegraded(t *testing.T) {
-	local, remote := testHello(t, func(h *wire.Hello) {
-		h.SchemaVersion = 9
-		h.SchemaHash = nil
-	})
-	n, ack := negotiate(local, remote)
-	if !ack.Accepted {
-		t.Fatalf("a newer peer must still sync: %s", ack.Reason)
-	}
-	if !n.Degraded {
-		t.Error("a newer peer's operations are stored unapplied, which is degraded")
-	}
-}
-
-// A peer too old to interpret: we refuse its operations but still serve ours.
-func TestNegotiateRefusesOpsFromAnUnreadableSchema(t *testing.T) {
-	local, remote := testHello(t, func(h *wire.Hello) {
-		h.SchemaVersion = 1
-		h.SchemaHash = nil
-	})
-	n, ack := negotiate(local, remote)
-	if !ack.Accepted {
-		t.Fatalf("we still serve our operations to an old peer: %s", ack.Reason)
-	}
-	if !n.RefuseTheirOps {
-		t.Error("operations below min-readable cannot be reduced and must not be requested")
-	}
-}
-
-func TestNegotiateReportsWhichSideMustUpgrade(t *testing.T) {
-	t.Run("remote is too old", func(t *testing.T) {
-		local, remote := testHello(t, func(h *wire.Hello) { h.ProtocolVersion = wire.VersionMin - 1 })
-		_, ack := negotiate(local, remote)
-		if ack.Accepted || ack.Code != transport.CloseUpgradeRequiredRemote {
-			t.Fatalf("accepted=%v code=%d", ack.Accepted, ack.Code)
-		}
-	})
-	t.Run("we are too old", func(t *testing.T) {
-		local, remote := testHello(t, func(h *wire.Hello) { h.ProtocolMin = wire.Version + 1 })
-		_, ack := negotiate(local, remote)
-		if ack.Accepted || ack.Code != transport.CloseUpgradeRequiredLocal {
-			t.Fatalf("accepted=%v code=%d", ack.Accepted, ack.Code)
-		}
-	})
-}
-
-// "full" is the only legal replica_class in v1. The field exists so leaf
-// replicas can arrive as a negotiation rather than as a protocol break, which
-// only works if this build refuses one instead of guessing.
-func TestNegotiateRefusesAnUnknownReplicaClass(t *testing.T) {
-	local, remote := testHello(t, func(h *wire.Hello) { h.ReplicaClass = "leaf" })
-	_, ack := negotiate(local, remote)
-	if ack.Accepted {
-		t.Fatal("a replica class this version cannot serve was accepted")
-	}
-}
-
 // ── batching ────────────────────────────────────────────────────────────────
 
 // DESIGN.md §8.3 bounds a batch by "≤ 256 ops or 512 KiB per batch, whichever
 // first". Only the first half is obvious, and a workspace whose payloads are
 // large is exactly the one that never converges if the second is missing.
 func TestWriteOpsSplitsByBothCountAndBytes(t *testing.T) {
-	sess := func(perBatch int) *session {
-		opts := Options{MaxOpsPerBatch: perBatch}
+	sess := func(perFrame int) *session {
+		opts := Options{MaxOpsPerFrame: perFrame}
 		opts.withDefaults()
 		return &session{e: &Engine{opts: opts}, maxFrame: wire.MaxFrame}
 	}
@@ -309,6 +148,48 @@ func TestWriteOpsSplitsByBothCountAndBytes(t *testing.T) {
 		}
 	})
 
+	// The other half of the split gate-a §7 asked for. A default session puts
+	// two hundred operations in *one* frame, because the wire's cap is 256
+	// (DESIGN.md §8.1, frozen), while the receiver applies the same two hundred
+	// in chunks of MaxApplyBatch — see
+	// TestTheApplyTransactionIsSmallerThanTheWireFrame, which asserts the other
+	// end. Neither test alone shows the two limits are independent; together
+	// they do.
+	t.Run("the wire cap is not the apply batch", func(t *testing.T) {
+		var buf bytes.Buffer
+		s := sess(0) // defaults, as a real session has them
+		if err := s.writeOps(&buf, envelopes(200, 8)); err != nil {
+			t.Fatal(err)
+		}
+		frames := read(t, &buf)
+		if len(frames) != 1 || len(frames[0].Envelopes) != 200 {
+			t.Fatalf("%d frames, first carrying %d envelopes: two hundred small "+
+				"operations fit in one frame at the frozen cap of %d",
+				len(frames), len(frames[0].Envelopes), wire.MaxOpsPerFrame)
+		}
+		if s.e.opts.MaxApplyBatch >= 200 {
+			t.Fatalf("MaxApplyBatch is %d, so this test cannot distinguish the two limits",
+				s.e.opts.MaxApplyBatch)
+		}
+	})
+
+	// A caller asking for more than the frozen cap is clamped, not obeyed. The
+	// alternative is frames every shipped peer refuses, produced by a build that
+	// reported no error — a workspace that never converges, with a
+	// configuration file that looks fine.
+	t.Run("the frozen cap cannot be raised", func(t *testing.T) {
+		var buf bytes.Buffer
+		if err := sess(wire.MaxOpsPerFrame*4).writeOps(&buf, envelopes(300, 8)); err != nil {
+			t.Fatal(err)
+		}
+		for i, f := range read(t, &buf) {
+			if len(f.Envelopes) > wire.MaxOpsPerFrame {
+				t.Errorf("frame %d carried %d envelopes, over the frozen cap of %d",
+					i, len(f.Envelopes), wire.MaxOpsPerFrame)
+			}
+		}
+	})
+
 	t.Run("by bytes", func(t *testing.T) {
 		var buf bytes.Buffer
 		// Sixteen operations of 200 KiB would be one frame by count and four
@@ -344,11 +225,38 @@ func TestEngineRefusesAnUnknownAdvertisedFeature(t *testing.T) {
 		t.Errorf("error should name the typo and the known set, got: %v", err)
 	}
 
-	// Every frozen feature must be advertisable, or the check refuses something
-	// legitimate. These Options are otherwise empty, so New still fails — on the
-	// missing log, which is the point: the complaint must not be about features.
-	_, err = New(Options{Features: wire.Features})
+	// Every frozen feature this build can honour must be advertisable, or the
+	// check refuses something legitimate. These Options are otherwise empty, so
+	// New still fails — on the missing log, which is the point: the complaint
+	// must not be about features.
+	var advertisable []string
+	for _, f := range wire.Features {
+		if f != wire.FeatureZstd {
+			advertisable = append(advertisable, f)
+		}
+	}
+	_, err = New(Options{Features: advertisable})
 	if err == nil || strings.Contains(err.Error(), "not a known feature") {
 		t.Errorf("the frozen feature set must be advertisable, got: %v", err)
+	}
+}
+
+// zstd is frozen vocabulary this build must refuse to advertise, and the reason
+// is not that compression is unimplemented — blobs and snapshots are equally
+// unimplemented and advertisable.
+//
+// It is that a feature's *absence* has a defined behaviour under DESIGN.md §10.1
+// ("no zstd ⇒ send uncompressed") and its false presence has none: advertising
+// it invites the peer to send frames this build would have to decode with a
+// decompressor bounded by §8.4's output and ratio caps, and there is no
+// decompressor here at all. A capability we cannot honour is the one thing the
+// additive-features rule does not survive.
+func TestEngineRefusesToAdvertiseCompressionItCannotBound(t *testing.T) {
+	_, err := New(Options{Features: []string{wire.FeatureZstd}})
+	if err == nil {
+		t.Fatal("advertising zstd with no decompressor was accepted")
+	}
+	if !strings.Contains(err.Error(), wire.FeatureZstd) || !strings.Contains(err.Error(), "8.4") {
+		t.Errorf("the error should name the feature and the bound it is missing, got: %v", err)
 	}
 }

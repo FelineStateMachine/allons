@@ -94,4 +94,29 @@ type PeerStatus struct {
 	// are storing its operations unapplied and forwarding them without
 	// interpreting them (DESIGN.md §10.2).
 	Degraded bool
+
+	// Strikes is how many protocol violations this endpoint has accumulated
+	// across sessions (DESIGN.md §8.4).
+	Strikes int
+	// QuarantinedUntil is when a strike-limit ejection expires, zero when the
+	// endpoint is not quarantined.
+	QuarantinedUntil time.Time
+	// Blocked reports that the endpoint reached the across-sessions strike limit
+	// and will not be dialed or accepted until a user clears it. It is separate
+	// from a quarantine because only one of the two ends on its own.
+	Blocked bool
+
+	// Inflight is how many operations have been read from this peer and are not
+	// yet durable, and InflightPeak the session's high-water mark
+	// (DESIGN.md §8.4's bounded queue). A peak at the ceiling says the session
+	// was reading faster than the disk could apply — which is backpressure
+	// working, not a fault, and is the difference between diagnosing a slow peer
+	// and a slow disk.
+	Inflight     int
+	InflightPeak int
+	// Throttled is how long this peer's ingest has been delayed in total by
+	// PeerBytesPerHour (DESIGN.md §16.1). It is a delay and never a rejection
+	// (§16.1a), so a non-zero value here is a rate limit doing its job rather
+	// than data being lost.
+	Throttled time.Duration
 }

@@ -7,6 +7,7 @@ import (
 	"io"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/FelineStateMachine/allons/local/transport"
 )
@@ -34,6 +35,15 @@ type memNet struct {
 	// is half of the fault DESIGN.md §8.2 promises costs latency and nothing
 	// else.
 	dropDatagrams atomic.Bool
+
+	// mute makes every write succeed and deliver nothing, in both directions.
+	//
+	// It is how a test produces the one condition a reliable stream cannot
+	// otherwise show: a peer that is still connected as far as the transport is
+	// concerned and has stopped saying anything. That is what
+	// DESIGN.md §16.1's SessionTimeout exists for, and a partition that broke
+	// the pipes would be an entirely different fault.
+	mute atomic.Bool
 }
 
 func newMemNet() *memNet {
@@ -137,20 +147,31 @@ type memConn struct {
 	closeOnce sync.Once
 	closed    chan struct{}
 
-	mu    sync.Mutex
-	pipes []*memPipe
+	// code is the close code this side was closed with, whichever end called
+	// CloseWith. A real transport delivers it to the peer (DESIGN.md §8.3 —
+	// "the UI can say *why*"), so the stub records it: a test asserting that a
+	// peer was told CloseStrikeLimit rather than merely disconnected has nowhere
+	// else to look.
+	code atomic.Uint32
+	// gotCode is closed when a code has been recorded, so a test can wait for
+	// one instead of polling.
+	gotCode  chan struct{}
+	codeOnce sync.Once
+	mu       sync.Mutex
+	pipes    []*memPipe
 }
 
 func newConnPair(net *memNet, a, b transport.EndpointID) (*memConn, *memConn) {
 	mk := func(local, remote transport.EndpointID) *memConn {
 		return &memConn{
-			net:    net,
-			local:  local,
-			remote: remote,
-			biIn:   make(chan transport.Stream, 8),
-			uniIn:  make(chan io.ReadCloser, 64),
-			dgIn:   make(chan []byte, 64),
-			closed: make(chan struct{}),
+			net:     net,
+			local:   local,
+			remote:  remote,
+			biIn:    make(chan transport.Stream, 8),
+			uniIn:   make(chan io.ReadCloser, 64),
+			dgIn:    make(chan []byte, 64),
+			closed:  make(chan struct{}),
+			gotCode: make(chan struct{}),
 		}
 	}
 	x, y := mk(a, b), mk(b, a)
@@ -170,7 +191,7 @@ func (c *memConn) OpenBi(ctx context.Context) (transport.Stream, error) {
 	if c.isClosed() {
 		return nil, transport.ErrClosed
 	}
-	out, in := newPipe(), newPipe()
+	out, in := newPipe(c.net), newPipe(c.net)
 	c.track(out, in)
 	c.peer.track(out, in)
 
@@ -199,7 +220,7 @@ func (c *memConn) OpenUni(ctx context.Context) (io.WriteCloser, error) {
 	if c.isClosed() {
 		return nil, transport.ErrClosed
 	}
-	p := newPipe()
+	p := newPipe(c.net)
 	c.track(p)
 	c.peer.track(p)
 
@@ -229,7 +250,7 @@ func (c *memConn) AcceptUni(ctx context.Context) (io.ReadCloser, error) {
 // and delivers nothing. That is exactly the failure DESIGN.md §8.2 says must
 // cost latency and no more.
 func (c *memConn) SendDatagram(b []byte) error {
-	if c.net.dropDatagrams.Load() {
+	if c.net.dropDatagrams.Load() || c.net.mute.Load() {
 		return nil
 	}
 	cp := make([]byte, len(b))
@@ -256,10 +277,33 @@ func (c *memConn) Path() transport.PathInfo {
 	return transport.PathInfo{Kind: transport.PathDirect}
 }
 
-func (c *memConn) CloseWith(uint32, string) error {
+func (c *memConn) CloseWith(code uint32, _ string) error {
+	c.note(code)
+	c.peer.note(code)
 	c.shutdown()
 	c.peer.shutdown()
 	return nil
+}
+
+// note records the close code once. Once, because the first reason is the real
+// one: a session ejected on the strike limit and then torn down normally must
+// not report itself as a normal close.
+func (c *memConn) note(code uint32) {
+	c.codeOnce.Do(func() {
+		c.code.Store(code)
+		close(c.gotCode)
+	})
+}
+
+// closedWith waits for this connection to be closed and reports the code. It is
+// the assertion surface for every "the peer was told why" test.
+func (c *memConn) closedWith(within time.Duration) (uint32, bool) {
+	select {
+	case <-c.gotCode:
+		return c.code.Load(), true
+	case <-time.After(within):
+		return 0, false
+	}
 }
 
 func (c *memConn) shutdown() {
@@ -294,6 +338,7 @@ func (c *memConn) isClosed() bool {
 // deadlock is a bug in the engine's goroutine structure rather than an artefact
 // of the harness, which is what a stub is for.
 type memPipe struct {
+	net    *memNet
 	mu     sync.Mutex
 	cond   *sync.Cond
 	buf    []byte
@@ -301,8 +346,8 @@ type memPipe struct {
 	broken bool
 }
 
-func newPipe() *memPipe {
-	p := &memPipe{}
+func newPipe(n *memNet) *memPipe {
+	p := &memPipe{net: n}
 	p.cond = sync.NewCond(&p.mu)
 	return p
 }
@@ -329,6 +374,12 @@ func (p *memPipe) Write(b []byte) (int, error) {
 	defer p.mu.Unlock()
 	if p.broken || p.wclose {
 		return 0, transport.ErrClosed
+	}
+	if p.net.mute.Load() {
+		// Accepted and dropped, which is what a dead path looks like from the
+		// sending side: a write into a socket whose peer has stopped reading
+		// succeeds for as long as the window allows.
+		return len(b), nil
 	}
 	p.buf = append(p.buf, b...)
 	p.cond.Broadcast()

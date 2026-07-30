@@ -2,14 +2,15 @@ package sync_test
 
 import (
 	"context"
-	"io"
 	"log/slog"
+	stdsync "sync"
 	"testing"
 	"time"
 
 	"github.com/FelineStateMachine/allons/local"
 	"github.com/FelineStateMachine/allons/local/oplog"
 	sync "github.com/FelineStateMachine/allons/local/sync"
+	"github.com/FelineStateMachine/allons/local/transport"
 )
 
 // The interval every test runs the anti-entropy timer at. Short enough that a
@@ -21,6 +22,67 @@ type node struct {
 	*replica
 	tr     *memTransport
 	engine *sync.Engine
+	logs   *recorder
+
+	// sim is set instead of tr for the two tests that run against localtest's
+	// simulator rather than the stub above (see localnet_test.go).
+	sim transport.Transport
+}
+
+// recorder keeps every log record a node emitted.
+//
+// DESIGN.md §8.4 does not only require that a limit be enforced, it requires
+// that hitting one be *reported* — "logged with slog at WARN with the peer's
+// replica_id and reason code" — because a limit that fires silently is
+// indistinguishable from a network fault to whoever has to explain it. So the
+// log is part of the behaviour, and a few tests below assert on it.
+type recorder struct {
+	mu      stdsync.Mutex
+	records []slog.Record
+}
+
+func (r *recorder) Enabled(context.Context, slog.Level) bool { return true }
+
+func (r *recorder) Handle(_ context.Context, rec slog.Record) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.records = append(r.records, rec.Clone())
+	return nil
+}
+
+func (r *recorder) WithAttrs([]slog.Attr) slog.Handler { return r }
+func (r *recorder) WithGroup(string) slog.Handler      { return r }
+
+// warned reports whether a WARN record carrying the given reason_code was
+// emitted, and whether it identified the offender — the two things §8.4 asks
+// for.
+//
+// Either identifier counts. §8.4 says "with the peer's replica_id", and for a
+// connection refused before HELLO there is no replica_id yet: the endpoint is
+// all that is known, and logging it is the honest substitute. What must never
+// happen is a limit firing against nobody in particular.
+func (r *recorder) warned(reasonCode string) (found, identified bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, rec := range r.records {
+		if rec.Level < slog.LevelWarn {
+			continue
+		}
+		var matched, named bool
+		rec.Attrs(func(a slog.Attr) bool {
+			switch a.Key {
+			case "reason_code":
+				matched = a.Value.String() == reasonCode
+			case "peer", "endpoint":
+				named = named || a.Value.String() != ""
+			}
+			return true
+		})
+		if matched {
+			return true, named
+		}
+	}
+	return false, false
 }
 
 // newPair builds two replicas of one workspace, wired through an in-memory
@@ -31,31 +93,44 @@ func newPair(t *testing.T, tune func(o *sync.Options)) (*node, *node) {
 	template, id := newWorkspaceTemplate(t)
 	net := newMemNet()
 
-	build := func(name string) *node {
-		r := newReplica(t, template, id)
-		tr := net.endpoint(name)
-		opts := sync.Options{
-			Log:                 r.log,
-			Transport:           tr,
-			SigningKey:          r.key,
-			Logger:              slog.New(slog.NewTextHandler(io.Discard, nil)),
-			AntiEntropyInterval: testInterval,
-			HandshakeTimeout:    5 * time.Second,
-			DialBackoff:         5 * time.Millisecond,
-			MaxDialBackoff:      50 * time.Millisecond,
-		}
-		if tune != nil {
-			tune(&opts)
-		}
-		e, err := sync.New(opts)
-		if err != nil {
-			t.Fatalf("new engine: %v", err)
-		}
-		return &node{replica: r, tr: tr, engine: e}
-	}
-
-	a, b := build("alpha"), build("bravo")
+	a, b := newNode(t, net, template, id, "alpha", tune), newNode(t, net, template, id, "bravo", tune)
 	return a, b
+}
+
+// newNode builds one replica and its engine on the given network.
+//
+// The acknowledgement interval is short here and the reject backoff too, because
+// every test in this file is about a protocol behaviour rather than about a
+// duration: the defaults are DESIGN.md §8.3's two seconds and thirty, and the
+// tests that are specifically about them set their own.
+func newNode(t *testing.T, net *memNet, template string, id local.WorkspaceID,
+	name string, tune func(*sync.Options)) *node {
+	t.Helper()
+
+	r := newReplica(t, template, id)
+	tr := net.endpoint(name)
+	logs := &recorder{}
+	opts := sync.Options{
+		Log:                 r.log,
+		Transport:           tr,
+		SigningKey:          r.key,
+		Logger:              slog.New(logs),
+		AntiEntropyInterval: testInterval,
+		HandshakeTimeout:    5 * time.Second,
+		DialBackoff:         5 * time.Millisecond,
+		MaxDialBackoff:      50 * time.Millisecond,
+		RejectBackoff:       5 * time.Millisecond,
+		MaxRejectBackoff:    50 * time.Millisecond,
+		AckInterval:         testInterval,
+	}
+	if tune != nil {
+		tune(&opts)
+	}
+	e, err := sync.New(opts)
+	if err != nil {
+		t.Fatalf("new engine: %v", err)
+	}
+	return &node{replica: r, tr: tr, engine: e, logs: logs}
 }
 
 func (n *node) start(t *testing.T) {
@@ -259,12 +334,12 @@ func TestOutOfOrderOpsBatchesConverge(t *testing.T) {
 	}
 
 	for _, b := range batches {
-		if err := inOrder.log.Apply(ctx, b); err != nil {
+		if _, err := inOrder.log.Apply(ctx, b); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for i := len(batches) - 1; i >= 0; i-- {
-		if err := reversed.log.Apply(ctx, batches[i]); err != nil {
+		if _, err := reversed.log.Apply(ctx, batches[i]); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -299,7 +374,7 @@ func TestGapHoldsContiguousBackWhileMaxAdvances(t *testing.T) {
 		if err != nil || len(envs) != 1 {
 			t.Fatalf("read seq %d: %v", seq, err)
 		}
-		if err := receiver.log.Apply(ctx, envs); err != nil {
+		if _, err := receiver.log.Apply(ctx, envs); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -328,7 +403,7 @@ func TestAckOnlyAfterDurability(t *testing.T) {
 	a, b := newPair(t, nil)
 
 	release := make(chan struct{})
-	b.log.beforeApply = func() { <-release }
+	b.log.beforeApply = func([]oplog.Envelope) { <-release }
 
 	for i := int64(1); i <= 3; i++ {
 		a.emit(i)

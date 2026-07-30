@@ -12,6 +12,7 @@ import (
 	stdsync "sync"
 	"time"
 
+	"github.com/FelineStateMachine/allons/local/diag"
 	"github.com/FelineStateMachine/allons/local/oplog"
 	"github.com/FelineStateMachine/allons/local/transport"
 	"github.com/FelineStateMachine/allons/local/wire"
@@ -35,8 +36,75 @@ const (
 	DefaultDialBackoff = time.Second
 	// DefaultMaxDialBackoff is the ceiling.
 	DefaultMaxDialBackoff = 5 * time.Minute
+	// DefaultRejectBackoff is the first delay after a peer *reached* us and
+	// refused, or we refused it.
+	//
+	// DESIGN.md §8.3 asks for "separate budgets for dial failed (network) and
+	// handshake rejected (semantic) — the latter backs off much harder and
+	// surfaces to the user rather than retrying quietly". A refusal is a
+	// statement about identity, versions, or schema, and none of those change
+	// because a second has passed: retrying at the network budget's pace would
+	// be thirty pointless handshakes a minute, each of them a log line that
+	// buries the one that explains the problem.
+	DefaultRejectBackoff = 30 * time.Second
+	// DefaultMaxRejectBackoff is the semantic ceiling. An hour, against the
+	// network budget's five minutes: an incompatible version is fixed by
+	// installing an update, which is a human timescale, and the UI is already
+	// telling the user so.
+	DefaultMaxRejectBackoff = time.Hour
 	// DefaultMaxPeerSessions bounds concurrent sessions (DESIGN.md §8.4).
 	DefaultMaxPeerSessions = 32
+	// DefaultMaxOpStreams is how many inbound operation streams one peer may
+	// have open at once (DESIGN.md §8.4's "2 op").
+	DefaultMaxOpStreams = 2
+	// DefaultMaxInflightOps is the bounded inbound queue of DESIGN.md §8.4.
+	// When it is full the session stops reading, so the pressure lands on the
+	// sender's flow control rather than in this process's heap.
+	DefaultMaxInflightOps = 1024
+	// DefaultMaxApplyBatch is how many operations one apply transaction covers.
+	//
+	// Sixty-four, not the 256 of DESIGN.md §16.1's shipped default and *not*
+	// wire.MaxOpsPerFrame, which is frozen. docs/gate-a.md §4.1 measured this
+	// number: at 256 a transaction dirties more pages than the page cache holds,
+	// so the pager spills mid-transaction, and 64 comes out both 16% faster and
+	// holding the single write lock for 15 ms instead of 70 — which is how long a
+	// keystroke can be made to wait behind a peer's backlog (DESIGN.md §19.1).
+	// Both axes favour it, which is rare enough to act on.
+	//
+	// It is a measurement, so it belongs to whatever the numbers say next: gate-a
+	// §5 records that an fsync-per-batch ACK would move the curve, and this
+	// number moves with it. That is precisely why it must not share a constant
+	// with a wire limit that cannot move at all.
+	DefaultMaxApplyBatch = 64
+	// DefaultAckInterval and DefaultAckEveryOps rate-limit acknowledgement:
+	// DESIGN.md §8.3's "peers ACK their durable heads at most every 2 s or every
+	// 64 ops".
+	DefaultAckInterval = 2 * time.Second
+	// DefaultAckEveryOps is the operation count that sends an ACK early.
+	DefaultAckEveryOps = 64
+	// DefaultPeerBytesPerHour is the receiver-side ingest rate limit, per
+	// replica (DESIGN.md §16.1). It only ever *delays* — §16.1a's rule is that
+	// anything which could reject or quarantine must be replicated policy, so a
+	// throttle is safe to configure per device and a rejection threshold is not.
+	DefaultPeerBytesPerHour int64 = 256 << 20
+	// DefaultThrottleBurst is how much of the ingest budget may be spent at
+	// once: one minute's worth.
+	//
+	// A bucket with no burst delays every frame, which turns a rate limit into
+	// per-frame latency and makes the idle-then-active shape of a desktop
+	// application permanently slow. A bucket with an hour of burst does not
+	// limit anything until an hour of abuse has landed.
+	DefaultThrottleBurst = time.Minute
+	// DefaultSessionTimeout closes a session that has heard nothing from its
+	// peer for this long (DESIGN.md §16.1's "30m without progress"). Anti-entropy
+	// runs every 30 s, so silence for thirty minutes means the peer is gone
+	// however healthy the socket looks.
+	DefaultSessionTimeout = 30 * time.Minute
+	// DefaultStreamIdleTimeout abandons an operation stream that has gone quiet
+	// mid-transfer (DESIGN.md §16.1). Abandoning it is cheap and safe:
+	// anti-entropy asks again, and a half-finished stream that nobody closes is
+	// a goroutine and a buffer held for a peer that has stopped talking.
+	DefaultStreamIdleTimeout = 60 * time.Second
 )
 
 // Options configures an Engine.
@@ -63,15 +131,63 @@ type Options struct {
 	HandshakeTimeout time.Duration
 	// MaxWantSpan chunks WANT ranges (DESIGN.md §8.3).
 	MaxWantSpan uint64
-	// MaxOpsPerBatch bounds one OPS frame (DESIGN.md §8.1).
-	MaxOpsPerBatch int
+	// MaxOpsPerFrame bounds one OPS frame we *send* (DESIGN.md §8.1). It cannot
+	// exceed wire.MaxOpsPerFrame, which is frozen: a larger frame is one every
+	// shipped peer refuses.
+	//
+	// It is not the size of an apply transaction. That is MaxApplyBatch, and the
+	// two are separate on purpose — see wire.MaxOpsPerFrame.
+	MaxOpsPerFrame int
+	// MaxApplyBatch bounds how many operations go to Log.Apply in one call, and
+	// therefore how long one transaction holds the single writer
+	// (DESIGN.md §6, §19.1). Default DefaultMaxApplyBatch, which docs/gate-a.md
+	// §4.1 measured.
+	MaxApplyBatch int
+	// MaxInflightOps bounds operations read from the wire but not yet durable
+	// (DESIGN.md §8.4). Reaching it stops the reader, so the sender feels it.
+	MaxInflightOps int
+	// MaxOpStreams bounds concurrent inbound operation streams per peer
+	// (DESIGN.md §8.4). Excess streams are reset.
+	MaxOpStreams int
+	// AckInterval and AckEveryOps rate-limit ACK (DESIGN.md §8.3). An ACK is
+	// never dropped, only coalesced: it is what feeds the compaction floor of
+	// §12, so one that never arrives would stall a floor rather than merely a
+	// progress bar.
+	AckInterval time.Duration
+	// AckEveryOps sends an ACK early once this many operations are durable.
+	AckEveryOps int
+	// PeerBytesPerHour throttles inbound bytes per remote replica
+	// (DESIGN.md §16.1). Negative disables it; zero means the default.
+	PeerBytesPerHour int64
+	// ThrottleBurst is how much of PeerBytesPerHour may be spent at once.
+	ThrottleBurst time.Duration
+	// SessionTimeout closes a session that has heard nothing for this long
+	// (DESIGN.md §16.1).
+	SessionTimeout time.Duration
+	// StreamIdleTimeout abandons an inbound operation stream that has gone
+	// quiet (DESIGN.md §16.1).
+	StreamIdleTimeout time.Duration
+	// StrikeLimit is how many strikes end a session (DESIGN.md §8.4).
+	StrikeLimit int
+	// PersistentStrikeLimit is how many strikes across sessions block an
+	// endpoint until a user clears it.
+	PersistentStrikeLimit int
+	// StrikeQuarantine is how long an ejected endpoint is refused.
+	StrikeQuarantine time.Duration
 	// MaxFrame is the frame ceiling we announce; the session uses the minimum
 	// of the two.
 	MaxFrame int
-	// DialBackoff is the first reconnect delay.
+	// DialBackoff is the first reconnect delay after a *network* failure.
 	DialBackoff time.Duration
-	// MaxDialBackoff is the reconnect ceiling.
+	// MaxDialBackoff is the network ceiling.
 	MaxDialBackoff time.Duration
+	// RejectBackoff is the first reconnect delay after a *semantic* refusal —
+	// a bad proof, an incompatible version, a schema hash mismatch. It is much
+	// harder than the network budget and surfaces to the user rather than
+	// retrying quietly (DESIGN.md §8.3).
+	RejectBackoff time.Duration
+	// MaxRejectBackoff is the semantic ceiling.
+	MaxRejectBackoff time.Duration
 	// MaxPeerSessions bounds concurrent sessions (DESIGN.md §8.4).
 	MaxPeerSessions int
 	// Features are the optional capabilities we offer (DESIGN.md §10.1).
@@ -104,8 +220,48 @@ func (o *Options) withDefaults() {
 	if o.MaxWantSpan == 0 {
 		o.MaxWantSpan = DefaultMaxWantSpan
 	}
-	if o.MaxOpsPerBatch <= 0 {
-		o.MaxOpsPerBatch = wire.MaxOpsPerBatch
+	if o.MaxOpsPerFrame <= 0 || o.MaxOpsPerFrame > wire.MaxOpsPerFrame {
+		// Clamped rather than reported, because the frozen cap is not an
+		// application's decision to get wrong: a frame over it is refused by
+		// every peer, so honouring a larger request would produce a workspace
+		// that never converges and no error anywhere.
+		o.MaxOpsPerFrame = wire.MaxOpsPerFrame
+	}
+	if o.MaxApplyBatch <= 0 {
+		o.MaxApplyBatch = DefaultMaxApplyBatch
+	}
+	if o.MaxInflightOps <= 0 {
+		o.MaxInflightOps = DefaultMaxInflightOps
+	}
+	if o.MaxOpStreams <= 0 {
+		o.MaxOpStreams = DefaultMaxOpStreams
+	}
+	if o.AckInterval <= 0 {
+		o.AckInterval = DefaultAckInterval
+	}
+	if o.AckEveryOps <= 0 {
+		o.AckEveryOps = DefaultAckEveryOps
+	}
+	if o.PeerBytesPerHour == 0 {
+		o.PeerBytesPerHour = DefaultPeerBytesPerHour
+	}
+	if o.ThrottleBurst <= 0 {
+		o.ThrottleBurst = DefaultThrottleBurst
+	}
+	if o.SessionTimeout <= 0 {
+		o.SessionTimeout = DefaultSessionTimeout
+	}
+	if o.StreamIdleTimeout <= 0 {
+		o.StreamIdleTimeout = DefaultStreamIdleTimeout
+	}
+	if o.StrikeLimit <= 0 {
+		o.StrikeLimit = DefaultStrikeLimit
+	}
+	if o.PersistentStrikeLimit <= 0 {
+		o.PersistentStrikeLimit = DefaultPersistentStrikeLimit
+	}
+	if o.StrikeQuarantine <= 0 {
+		o.StrikeQuarantine = DefaultStrikeQuarantine
 	}
 	if o.MaxFrame <= 0 {
 		o.MaxFrame = wire.MaxFrame
@@ -115,6 +271,12 @@ func (o *Options) withDefaults() {
 	}
 	if o.MaxDialBackoff <= 0 {
 		o.MaxDialBackoff = DefaultMaxDialBackoff
+	}
+	if o.RejectBackoff <= 0 {
+		o.RejectBackoff = DefaultRejectBackoff
+	}
+	if o.MaxRejectBackoff <= 0 {
+		o.MaxRejectBackoff = DefaultMaxRejectBackoff
 	}
 	if o.MaxPeerSessions <= 0 {
 		o.MaxPeerSessions = DefaultMaxPeerSessions
@@ -128,10 +290,12 @@ func (o *Options) withDefaults() {
 // ticket is opaque, and only the transport that produced one knows its shape
 // (DESIGN.md §9.5). AddPeer therefore asks the transport it was given.
 //
-// LEFT FOR v0.1-d: this method belongs on transport.Transport itself, and moves
-// there when the iroh implementation lands and there is a second implementation
-// to keep honest. Until then an engine given a transport that cannot resolve
-// tickets reports it rather than guessing at a format.
+// LEFT FOR whoever owns the transport interface: this method belongs on
+// transport.Transport itself, and moving it is a change to that interface's API
+// rather than to this package's. It waits for the iroh implementation to land so
+// there are two implementations to keep the shape honest. Until then an engine
+// given a transport that cannot resolve tickets reports it rather than guessing
+// at a format.
 type TicketResolver interface {
 	// ResolveTicket turns a ticket into a dialable address.
 	ResolveTicket(ctx context.Context, t transport.Ticket) (transport.Addr, error)
@@ -183,7 +347,7 @@ func (p *peer) attach(s *session) {
 	p.sess = s
 }
 
-func (p *peer) status(endpoint transport.EndpointID, path transport.PathInfo) PeerStatus {
+func (p *peer) status(endpoint transport.EndpointID) PeerStatus {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	acked := make(map[oplog.ReplicaID]uint64, len(p.acked))
@@ -195,7 +359,6 @@ func (p *peer) status(endpoint transport.EndpointID, path transport.PathInfo) Pe
 		Replica:  p.replica,
 		State:    p.state,
 		Reason:   p.reason,
-		Path:     path,
 		LastAck:  p.lastAck,
 		Acked:    acked,
 		Degraded: p.degraded,
@@ -220,6 +383,12 @@ type Engine struct {
 	cancel context.CancelFunc
 	wg     stdsync.WaitGroup
 
+	// strikes is per-endpoint misbehaviour accounting (DESIGN.md §8.4). It lives
+	// on the engine rather than on a session because its whole purpose is to
+	// outlive one: three strikes end a session, and ten across sessions mean the
+	// reconnect loop *is* the abuse.
+	strikes *strikeLedger
+
 	mu       stdsync.Mutex
 	started  bool
 	closed   bool
@@ -227,6 +396,10 @@ type Engine struct {
 	resumed  chan struct{}
 	peers    map[transport.EndpointID]*peer
 	sessions map[transport.EndpointID]*session
+	// throttles are ingest rate limits keyed by *replica*, not by endpoint, as
+	// DESIGN.md §16.1 specifies: one device reachable at several endpoints
+	// (§9.1) gets one budget, not one per network profile.
+	throttles map[oplog.ReplicaID]*throttle
 }
 
 // New builds an engine. It touches neither the network nor the log.
@@ -245,6 +418,20 @@ func New(opts Options) (*Engine, error) {
 		if !slices.Contains(wire.Features, f) {
 			return nil, fmt.Errorf("sync: %q is not a known feature; this build knows %s",
 				f, strings.Join(wire.Features, ", "))
+		}
+		// zstd is the one frozen feature this build must not advertise.
+		//
+		// Advertising it tells the peer "you may send me compressed frames", and
+		// DESIGN.md §8.4 requires any decompressor to be bounded by an absolute
+		// output cap *and* a 100:1 ratio cap enforced by a limited reader. There
+		// is no decompressor here at all, so an advertisement would be a promise
+		// to decode something we would have to refuse — which is the one shape
+		// §10.1's additive-features rule does not survive, because a feature's
+		// absence behaviour is defined and its *false presence* is not.
+		if f == wire.FeatureZstd {
+			return nil, errors.New("sync: this build cannot advertise " + wire.FeatureZstd +
+				" — frame compression needs the output and ratio caps of DESIGN.md §8.4, " +
+				"and no decompressor is wired yet (see docs/deferred.md)")
 		}
 	}
 	if opts.Log == nil {
@@ -266,10 +453,59 @@ func New(opts Options) (*Engine, error) {
 		log:      opts.Logger,
 		now:      opts.Now,
 		features: append([]string(nil), opts.Features...),
-		resumed:  make(chan struct{}),
-		peers:    make(map[transport.EndpointID]*peer),
-		sessions: make(map[transport.EndpointID]*session),
+		strikes: newStrikeLedger(opts.StrikeLimit, opts.PersistentStrikeLimit,
+			opts.StrikeQuarantine, opts.Now),
+		resumed:   make(chan struct{}),
+		peers:     make(map[transport.EndpointID]*peer),
+		sessions:  make(map[transport.EndpointID]*session),
+		throttles: make(map[oplog.ReplicaID]*throttle),
 	}, nil
+}
+
+// throttleFor returns the ingest budget for one replica, creating it on first
+// contact.
+func (e *Engine) throttleFor(replica oplog.ReplicaID) *throttle {
+	if e.opts.PeerBytesPerHour < 0 {
+		return nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	t, ok := e.throttles[replica]
+	if !ok {
+		t = newThrottle(e.opts.PeerBytesPerHour, e.opts.ThrottleBurst, e.now)
+		e.throttles[replica] = t
+	}
+	return t
+}
+
+// throttleDelay reports how long one replica's ingest has been delayed in total,
+// or zero if it has no budget.
+func (e *Engine) throttleDelay(replica oplog.ReplicaID) time.Duration {
+	if replica == (oplog.ReplicaID{}) {
+		return 0
+	}
+	e.mu.Lock()
+	t := e.throttles[replica]
+	e.mu.Unlock()
+	return t.delayed()
+}
+
+// Unblock forgives an endpoint's strikes: the user action DESIGN.md §8.4's
+// persistent block requires.
+//
+// It is deliberately a separate call rather than a timeout. A quarantine expires
+// because a fault is usually transient; a block does not, because ten strikes
+// across separate sessions is not a fault, and a block that cleared itself would
+// leave the reconnect loop free to keep costing us handshakes forever.
+func (e *Engine) Unblock(endpoint transport.EndpointID) {
+	e.strikes.clear(endpoint)
+	e.mu.Lock()
+	p := e.peers[endpoint]
+	e.mu.Unlock()
+	if p != nil {
+		p.set(PeerIdle, "")
+	}
+	e.log.Info("peer unblocked by request", slog.String("endpoint", shortEndpoint(endpoint)))
 }
 
 // Start begins accepting inbound connections and dialing known peers.
@@ -492,14 +728,29 @@ func (e *Engine) Peers() []PeerStatus {
 
 	out := make([]PeerStatus, 0, len(entries))
 	for _, en := range entries {
-		var path transport.PathInfo
+		st := en.p.status(en.id)
 		if en.s != nil {
-			path = en.s.conn.Path()
+			// The path is read from the live connection, so "working, but every
+			// message pays a relay round trip" is visible as itself rather than
+			// as a healthy dot (DESIGN.md §14.1).
+			st.Path = en.s.conn.Path()
+			st.Inflight, st.InflightPeak = en.s.inflight.stats()
 		}
-		out = append(out, en.p.status(en.id, path))
+		// The throttle is read from the engine's own map rather than from the
+		// session, because a session assigns its throttle during the handshake and
+		// this method runs at any time — reading the field would be a race, and
+		// the map is where the budget actually lives anyway: it is per replica,
+		// shared by every session to that device (DESIGN.md §16.1).
+		st.Throttled = e.throttleDelay(st.Replica)
+		st.Strikes, st.QuarantinedUntil, st.Blocked = e.strikes.state(en.id)
+		out = append(out, st)
 	}
 	return out
 }
+
+// shortEndpoint is an endpoint identity in the shortened form DESIGN.md §14.2
+// uses for every identifier in a log line.
+func shortEndpoint(id transport.EndpointID) string { return diag.ShortID(id[:]) }
 
 // ── loops ───────────────────────────────────────────────────────────────────
 
@@ -513,12 +764,17 @@ func (e *Engine) startPeerLoop(p *peer) {
 
 // peerLoop dials one peer, runs the session, and backs off when either fails.
 //
-// The backoff is exponential with full jitter (DESIGN.md §8.3). Two budgets are
-// named there — a gentle one for "could not reach" and a much harder one for
-// "reached it and it refused us" — and separating them is v0.1-d's work; what
-// is here already refuses to hammer a peer that is simply away.
+// The backoff is exponential with full jitter, and there are two budgets, as
+// DESIGN.md §8.3 requires: a gentle one for "could not reach it", and a much
+// harder one for "reached it and one of us refused". They are separate because
+// the two failures have different remedies and different costs. A peer that is
+// simply asleep will be back, and retrying every few seconds costs one dial. A
+// peer running an incompatible version will refuse identically every time, and
+// retrying at that pace buries the one log line that explains why in a hundred
+// that do not — while the user, who is the only one who can fix it, is looking
+// at a UI that says nothing is wrong.
 func (e *Engine) peerLoop(ctx context.Context, p *peer) {
-	backoff := e.opts.DialBackoff
+	dialBackoff, rejectBackoff := e.opts.DialBackoff, e.opts.RejectBackoff
 	for {
 		if ctx.Err() != nil {
 			return
@@ -527,27 +783,67 @@ func (e *Engine) peerLoop(ctx context.Context, p *peer) {
 			return
 		}
 
+		// A quarantined or blocked endpoint is not dialed at all
+		// (DESIGN.md §8.4). Dialing one and being closed on would spend a
+		// handshake to learn what the ledger already knows.
+		if ok, why := e.strikes.admit(p.addr.Endpoint); !ok {
+			p.set(PeerEjected, why)
+			if !sleep(ctx, fullJitter(rejectBackoff)) {
+				return
+			}
+			rejectBackoff = nextBackoff(rejectBackoff, e.opts.MaxRejectBackoff)
+			continue
+		}
+
 		p.set(PeerDialing, "")
 		conn, err := e.tr.Dial(ctx, p.addr)
 		if err != nil {
 			p.set(PeerBackoff, err.Error())
-			if !sleep(ctx, fullJitter(backoff)) {
+			if !sleep(ctx, fullJitter(dialBackoff)) {
 				return
 			}
-			backoff = nextBackoff(backoff, e.opts.MaxDialBackoff)
+			dialBackoff = nextBackoff(dialBackoff, e.opts.MaxDialBackoff)
 			continue
 		}
-		backoff = e.opts.DialBackoff
+		// Reaching the peer resets the network budget and nothing else. A
+		// refusal we can reach every time is still a refusal.
+		dialBackoff = e.opts.DialBackoff
 
-		if err := e.serve(ctx, conn, p, true); err != nil && ctx.Err() == nil {
-			p.set(PeerBackoff, err.Error())
-			if !sleep(ctx, fullJitter(backoff)) {
+		err = e.serve(ctx, conn, p, true)
+		if err == nil || ctx.Err() != nil {
+			// A session that ran and ended cleanly resets both budgets: the
+			// handshake succeeded, which is what §8.3 says clears them.
+			rejectBackoff = e.opts.RejectBackoff
+			continue
+		}
+		var refusal *handshakeRefusal
+		if errors.As(err, &refusal) {
+			p.set(PeerIncompatible, refusal.reason)
+			if !sleep(ctx, fullJitter(rejectBackoff)) {
 				return
 			}
-			backoff = nextBackoff(backoff, e.opts.MaxDialBackoff)
+			rejectBackoff = nextBackoff(rejectBackoff, e.opts.MaxRejectBackoff)
+			continue
 		}
+		p.set(PeerBackoff, err.Error())
+		if !sleep(ctx, fullJitter(dialBackoff)) {
+			return
+		}
+		dialBackoff = nextBackoff(dialBackoff, e.opts.MaxDialBackoff)
 	}
 }
+
+// handshakeRefusal is a session that ended because one side would not agree,
+// rather than because the network failed. The distinction drives which backoff
+// budget applies and which of DESIGN.md §14.1's states the UI shows, and it has
+// to be carried in the error because by the time peerLoop sees it the session is
+// gone.
+type handshakeRefusal struct {
+	code   uint32
+	reason string
+}
+
+func (r *handshakeRefusal) Error() string { return "sync: " + r.reason }
 
 func (e *Engine) acceptLoop(ctx context.Context) {
 	for {
@@ -570,13 +866,31 @@ func (e *Engine) acceptLoop(ctx context.Context) {
 		}
 		e.mu.Unlock()
 
+		admitted, why := e.strikes.admit(conn.Remote())
+
 		switch {
 		case paused:
 			_ = conn.CloseWith(transport.CloseNormal, "replication paused")
 			continue
+		case !admitted:
+			// The quarantine of DESIGN.md §8.4, enforced on the way in. Told
+			// rather than dropped: a peer that knows it is quarantined can stop
+			// dialing, and a user reading the other device's UI sees a reason
+			// instead of a timeout.
+			p.set(PeerEjected, why)
+			e.log.Warn("refused a quarantined endpoint",
+				slog.String("endpoint", shortEndpoint(conn.Remote())),
+				slog.String(diag.AttrReasonCode, string(diag.ReasonQuotaExceeded)),
+				slog.String("reason", why))
+			_ = conn.CloseWith(transport.CloseStrikeLimit, why)
+			continue
 		case full:
 			// Accept and close with Busy rather than refusing to accept:
 			// the peer learns why (DESIGN.md §8.4).
+			e.log.Warn("refused a connection: too many sessions",
+				slog.String("endpoint", shortEndpoint(conn.Remote())),
+				slog.String(diag.AttrReasonCode, string(diag.ReasonQuotaExceeded)),
+				slog.Int("sessions", e.opts.MaxPeerSessions))
 			_ = conn.CloseWith(transport.CloseBusy, "too many peer sessions")
 			continue
 		}
@@ -611,6 +925,10 @@ func (e *Engine) serve(ctx context.Context, conn transport.Conn, p *peer, dial b
 		return err
 	}
 
+	// Per-session strike accounting starts at zero; the endpoint's across-session
+	// total does not (DESIGN.md §8.4).
+	e.strikes.beginSession(remote)
+
 	s := &session{
 		e:        e,
 		peer:     p,
@@ -620,6 +938,10 @@ func (e *Engine) serve(ctx context.Context, conn transport.Conn, p *peer, dial b
 		outbox:   make(chan wire.Frame, 64),
 		kick:     make(chan struct{}, 1),
 		pushKick: make(chan struct{}, 1),
+		inbound:  make(chan opBatch, 1),
+		ackDue:   make(chan struct{}, 1),
+		inflight: newInflightGate(e.opts.MaxInflightOps),
+		progress: e.now(),
 	}
 
 	e.mu.Lock()

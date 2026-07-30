@@ -49,9 +49,27 @@ const (
 	// 256 KiB of payload plus room for the header (DESIGN.md §8.1).
 	MaxBlobChunkFrame = 256<<10 + 4<<10
 
-	// MaxOpsPerBatch is the most envelopes one Ops frame carries
-	// (DESIGN.md §8.1).
-	MaxOpsPerBatch = 256
+	// MaxOpsPerFrame is the most envelopes one Ops frame carries: DESIGN.md
+	// §8.1's "≤ 256 per batch".
+	//
+	// **This is a wire limit and it cannot move.** It is frozen vocabulary: a
+	// receiver rejects a frame that exceeds it, so a build that raised the
+	// number would send frames every shipped peer refuses.
+	//
+	// It is deliberately *not* named MaxOpsPerBatch, and the name is the whole
+	// point. DESIGN.md §16.1 has a `Limits.MaxOpsPerBatch` too, and it is a
+	// different limit that happens to share this number: that one is how many
+	// operations one *apply transaction* covers, fixed by measurement
+	// (docs/gate-a.md §4.1 measures 64 as both 16% faster and a quarter of the
+	// write-lock hold) and free to change on any build. One constant serving
+	// both would tie a storage tuning decision to a frozen protocol constant,
+	// which is exactly why gate-a §7 declined to lower the number until the two
+	// were separated. A sender's frame budget and a receiver's transaction size
+	// are not the same decision.
+	//
+	// The receiver-side batch this package's consumer uses is
+	// `sync.Options.MaxApplyBatch`.
+	MaxOpsPerFrame = 256
 
 	// ReplicaClassFull is the only legal replica_class in v1
 	// (DESIGN.md §8.1).
@@ -64,6 +82,19 @@ const (
 
 	// DomainBinding prefixes the channel-binding hash.
 	DomainBinding = "allons.binding.v1"
+
+	// DomainSession prefixes the session proof carried by HELLO_ACK, which
+	// covers *both* sides' channel bindings and therefore both nonces
+	// (DESIGN.md §8.1). It is domain-separated from DomainHello because the two
+	// signatures cover different things and a verifier that accepted either
+	// where it wanted the other would accept a one-sided proof as a mutual one.
+	DomainSession = "allons.session.v1"
+
+	// NonceSize is the length of the HELLO channel-binding nonce
+	// (DESIGN.md §8.1). Thirty-two bytes because the nonce's only job is to be
+	// unguessable and never repeat, and a birthday collision at 2^128 is not a
+	// failure mode anybody has to reason about.
+	NonceSize = 32
 )
 
 // Feature names negotiated in HELLO. Features are strictly additive and each
@@ -77,7 +108,10 @@ const (
 	FeatureSnapshots = "snapshots"
 	// FeatureZstd is frame compression. Absent: send uncompressed. Off by
 	// default in v1 — a decompressor fed by an unauthenticated peer is a
-	// resource-exhaustion surface that needs the bounds in §8.4 first.
+	// resource-exhaustion surface that needs the bounds in §8.4 first, and this
+	// build has no decompressor at all, so `sync.New` refuses to advertise it:
+	// negotiating a capability we cannot honour is the one thing §10.1's
+	// additive-features rule does not survive.
 	FeatureZstd = "zstd"
 	// FeatureBlobMirror advertises that this replica stores blobs over
 	// EagerBlobMax on behalf of the workspace (§8.5), which is what makes a

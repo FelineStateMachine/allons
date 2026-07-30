@@ -162,8 +162,18 @@ type Hello struct {
 	// It ties the workspace identity to *this* connection, independently of
 	// the endpoint key, so a stolen endpoint key does not carry workspace
 	// write access with it (DESIGN.md §9.1).
+	//
+	// The nonce is never transmitted. It does not need to be: this field is a
+	// *commitment* to it, and HELLO_ACK's SessionProof covers both sides'
+	// commitments, so neither side can replay a recorded handshake without
+	// making the other reuse a nonce it will not reuse.
 	ChannelBinding []byte
 	// Proof is field 4: ed25519(replica_key, DomainHello ‖ ChannelBinding).
+	//
+	// It proves the sender holds the replica key and committed to this
+	// endpoint pair. It does not by itself prove freshness — the verifier
+	// cannot recompute a binding over a nonce it has never seen — which is what
+	// HelloAck.SessionProof is for.
 	Proof []byte
 	// MembershipCert is field 5: our capability, so a peer that has never
 	// heard of us can authorize us without a third party.
@@ -295,6 +305,11 @@ func decodeHello(b []byte) (*Hello, error) {
 // code and reason §8.3 requires so the UI can say *why* rather than showing a
 // timeout. A rejecting HelloAck is sent before the connection closes for that
 // reason alone.
+//
+// It also carries the mutual half of the identity proof. HELLO's own proof
+// cannot cover the peer's nonce, because the two HELLOs cross in flight; this
+// message is the first point at which both nonces exist, and it is already part
+// of the handshake, so binding them here is free.
 type HelloAck struct {
 	// Accepted is field 1. False means the session will not proceed and Code
 	// says why.
@@ -309,6 +324,18 @@ type HelloAck struct {
 	MaxFrame uint32
 	// Features is field 6: the intersection.
 	Features []string
+	// SessionProof is field 7: ed25519(replica_key, DomainSession ‖ B), where B
+	// is BLAKE3 over both endpoints and both channel bindings, ordered
+	// canonically so the two sides derive the same bytes.
+	//
+	// This is where DESIGN.md §8.1's nonce lands. A nonce cannot go in HELLO's
+	// proof, because both HELLOs are in flight at once (§8.3) and neither side
+	// has yet seen the other's commitment; by HELLO_ACK — which the handshake
+	// already exchanges, so this costs no extra round trip — both are known. A
+	// recorded handshake replayed at the same endpoint pair fails here, because
+	// the live side draws a fresh nonce and the replayed signature covers the
+	// old one.
+	SessionProof []byte
 }
 
 func (*HelloAck) isMessage() {}
@@ -324,6 +351,14 @@ func (a *HelloAck) Marshal() []byte {
 	e.varint(5, uint64(a.MaxFrame))
 	for _, f := range a.Features {
 		e.str(6, f)
+	}
+	// Emitted only when present, unlike this package's scalar fields. A
+	// rejecting HelloAck carries no session proof, and "present but empty" is
+	// not a state this message has: encoding one would make a round trip
+	// inexact — nil in, empty slice out — for the one message whose absent
+	// fields are meaningful.
+	if len(a.SessionProof) > 0 {
+		e.bytes(7, a.SessionProof)
 	}
 	return e.b
 }
@@ -358,6 +393,8 @@ func decodeHelloAck(b []byte) (*HelloAck, error) {
 			if s, err = d.slice(); err == nil {
 				a.Features = append(a.Features, string(s))
 			}
+		case num == 7 && w == wireBytes:
+			a.SessionProof, err = d.copyOut()
 		default:
 			err = d.skip(w)
 		}
@@ -436,7 +473,7 @@ func decodeWant(b []byte) (*Want, error) {
 
 // ── Ops ─────────────────────────────────────────────────────────────────────
 
-// Ops is a batch of marshalled envelopes, at most MaxOpsPerBatch of them
+// Ops is a batch of marshalled envelopes, at most MaxOpsPerFrame of them
 // (DESIGN.md §8.1).
 //
 // The envelopes are opaque bytes here. That is the boundary that makes
