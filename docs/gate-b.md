@@ -461,10 +461,42 @@ because it is a thing that is wrong rather than a result.
   requires `MACOSX_DEPLOYMENT_TARGET` pinned for `allons build`, and it is not
   pinned in this build.
 - **Two machines.** Obviously, and it is the whole remainder of this gate.
-- **`MaxPeerSessions` at its default of 32.** Each connection uses up to three
+- ~~**`MaxPeerSessions` at its default of 32.** Each connection uses up to three
   blocking cgo calls, each of which occupies an OS thread while parked. One
   connection is three threads; 32 sessions is close to a hundred. Nothing here
-  measured that, because nothing here opened more than one connection.
+  measured that, because nothing here opened more than one connection.~~
+
+  **Measured after the fact, and this was wrong.** The reasoning was sound and
+  the premise was false. `TestThreadCostPerConnection` opens eight live
+  connections, each with a bidirectional stream carrying real bytes, and counts
+  threads at the kernel rather than through `runtime/pprof` — because pprof's
+  `threadcreate` profile only sees threads the *Go* runtime made, and iroh is
+  Rust with its own runtime, so measuring it alone would have understated exactly
+  the thing in question.
+
+  | connections | OS threads above baseline | goroutines |
+  |---:|---:|---:|
+  | 1 | 3 | 14 |
+  | 4 | 3 | 47 |
+  | 8 | 3 | 91 |
+
+  The thread count does not move between one connection and eight, so the cost is
+  **O(1) in connections, not O(n)**: the pumps park in Go rather than inside cgo,
+  and iroh's runtime is a fixed-size pool. Only the goroutine count is linear
+  (~11 per connection, so ~355 at 32 sessions), and that is the cheap axis.
+
+  Extrapolating "0.5 threads per connection" from these numbers would be its own
+  mistake — the shape is flat, not shallow.
+
+  The test asserts the shape rather than the number, because the regression it
+  guards against is invisible until it is expensive: a change that made any pump
+  genuinely block inside cgo would restore the linear cost, and nothing else in
+  the suite would notice. At 32 sessions that is the difference between about
+  eleven threads and about a hundred.
+
+  Caveat: eight connections, one process, loopback, idle after one round trip. It
+  falsifies the per-connection-thread claim; it says nothing about behaviour under
+  sustained concurrent load.
 
 ### Reproducing
 
