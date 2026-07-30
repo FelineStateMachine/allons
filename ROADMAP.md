@@ -77,11 +77,44 @@ The benchmark in 0.0.4 is a gate, not a metric. A million-op catch-up that is un
 
 **Promise:** wire vocabulary frozen. Go API and DB schema explicitly unstable.
 
+**Status: all seven items landed.** 0.1-a through 0.1-g are implemented and committed, plus the wiring that made them reachable from an application (`Workspace.Sync()`, `Config.Sync`, the production `sync.Log`) and the localhost port §14.5 requires. The *exit criterion* is not met: nobody has run a real tool across three devices for two weeks, and Gate B is one check of three. Shipping the items is not the same as passing the gate, and this table is about the items.
+
+### ▸ Carried forward — deferrals on the timeline
+
+A deferral takes a place in this timeline. It does not drop a feature, weaken a promise, or live only in `docs/deferred.md` where nobody reading the plan will find it. `docs/deferred.md` holds the *reasoning*; the schedule is here.
+
+| Carried item | Now owned by | Why it moved |
+|---|---|---|
+| **Remote apply recomputes state projections in full — quadratic** | **0.2.0, and it blocks §18 phase 4** | Assigned to 0.1.0 and did not land. The fix is a `Reducer` contract change touching every generated reducer, so it was reachable from neither 0.1-d (protocol side) nor the wiring. Measured at 469 µs/op at a 40k backlog; extrapolates to ~90 min against phase 4's 10-min budget. **This is the largest known defect and it has no owner.** |
+| Retroactive operations make an op projection's insertion-order counters wrong | 0.2.0 | Assigned to 0.1.0 as a documentation gap; the cookbook it belongs in is not written. |
+| `effects/` is not checked for the `gen` import cycle | 0.2.0 | Comes due the first time an application writes an effect, and the authoring docs now describe how. |
+| Multi-workspace inbound connection routing | 0.2.0 | Found by the sync wiring. One endpoint, one `Accept`, and the target workspace is named in HELLO. Bites only with two or more replicating workspaces *and* an unknown dialer. |
+| A persistent peer block does not survive a restart | 0.2.0 | Needs a durable table `sync.Log` cannot create. |
+| `MaxQuarantineBytes` is not enforced | 0.2.0 | Needs replicated `policy.limits`. |
+| `diag.WorkspaceStatus` is only partly fed from the log | 0.2.0 | Peers/replication now are; `State`, `QuarantinedOps`, `Conflicts`, `Epoch`, `Local.PendingOps` are not. |
+| Pre-coalescing change-event depth is invisible | 0.2.0 | Needs a `Bus.Pending()` accessor. |
+| `allons dev --replicas N` orchestration and fault panel | 0.2.0 | Per-replica ports exist; multi-replica orchestration does not. |
+| uniffi-bindgen-go patches carried locally | 0.2.0, re-verified at **every** iroh pin move | Three upstream defects, one fatal. Fixing upstream is the named resolution. |
+| ACK promises "committed", not "on the platter" | 0.5.0 (Gate C) | The compaction floor is what makes it load-bearing. Re-run Gate A when it changes. |
+| Frame compression refused rather than bounded | whichever release first wants `zstd` | No decompressor exists, so it is not advertised. |
+| Only darwin/arm64 has a native transport | **pulled earlier — see Gate B** | Was 0.6.0/Gate D. Gate B check 2 cannot run without a second platform, so the LAN check now depends on it. |
+| Per-platform modules specified but not published | Gate D, before 0.6.0 | `go install` cannot produce a networked binary until CI publishes them. |
+| `MACOSX_DEPLOYMENT_TARGET` unpinned for the Rust build | Gate D | Every link warns. §15.3 already requires it pinned. |
+| `doctor` runs `quick_check`, never `integrity_check` | 0.6.0 | Lands with `doctor --rebuild`. |
+| Commit and per-reducer/projection durations unmeasured | 0.6.0 | Same instrumentation as §14.3's commit span. |
+| `EXPLAIN QUERY PLAN` index advice does not exist | 0.6.0 | §5.1 promises it in dev builds. |
+
 ### ▸ Gate B — the external dependency
 
 0.1-b is where iroh-ffi on darwin/arm64 stops being an assumption. Three checks, in order: in-process loopback dial, two machines on a LAN, two machines across NATs.
 
-Because `sync` depends on `transport` interfaces only, a failure here delays 0.1.0 without invalidating anything in 0.0.x. Fallbacks in descending preference: pin an older iroh-ffi release; contribute the fix upstream; implement `transport` over `quic-go` with relay-only connectivity and no hole punching. Name the fallback before you need it.
+**Check 1 passes** (`docs/gate-b.md`). Checks 2 and 3 have not run.
+
+**Scoping decision, taken by the project owner:** NAT traversal is **out of Gate B**. Proving iroh does hole punching is not this project's job — it is iroh's — and the cost of a Cloudflare-hosted peer to demonstrate it buys little. Local and LAN verification are sufficient. If NAT behaviour is ever wanted, host a peer and dial it from a laptop; do not treat it as a release gate.
+
+**Check 2 (LAN) is therefore the only one outstanding, and it is blocked on a build, not on hardware.** A LAN host is available at `ssh slate`. It is **Linux x86_64, with no cargo and Go 1.24.10** — below the 1.25 the framework requires. So check 2 needs, in order: a linux/amd64 iroh-ffi archive (which is the "only darwin/arm64" carried item above, pulled forward from 0.6.0), and Go 1.25+ on that host. Neither is hard; both are prerequisites, and neither was visible until the host was inspected.
+
+Because `sync` depends on `transport` interfaces only, a failure here delays 0.1.0 without invalidating anything in 0.0.x. Fallbacks in descending preference: pin an older iroh-ffi release; contribute the fix upstream; implement `transport` over `quic-go` with relay-only connectivity and no hole punching. Name the fallback before you need it. **No fallback has been taken.**
 
 ---
 
