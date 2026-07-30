@@ -247,7 +247,7 @@ func (e *endpoint) Ticket(ctx context.Context) (transport.Ticket, error) {
 
 	t, err := irohffi.EndpointTicketFromAddr(addr)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("transport/iroh: mint a ticket: %s", detail(err))
 	}
 	defer t.Destroy()
 	return transport.Ticket(t.String()), nil
@@ -259,7 +259,13 @@ func (e *endpoint) Ticket(ctx context.Context) (transport.Ticket, error) {
 func ParseTicket(t transport.Ticket) (transport.Addr, error) {
 	parsed, err := irohffi.EndpointTicketFromString(string(t))
 	if err != nil {
-		return transport.Addr{}, err
+		// Through detail, because the raw binding error's Error() is the string
+		// "IrohError" and nothing else (docs/gate-b.md §4.3b). This is the one
+		// place it was still leaking: Gate B's check 2 mutated a ticket on purpose
+		// and the failure it produced read `sync: resolve ticket: IrohError`, which
+		// names neither the ticket nor what was wrong with it.
+		return transport.Addr{}, fmt.Errorf(
+			"transport/iroh: that is not a valid iroh ticket: %s", detail(err))
 	}
 	defer parsed.Destroy()
 

@@ -99,7 +99,9 @@ A deferral takes a place in this timeline. It does not drop a feature, weaken a 
 | uniffi-bindgen-go patches carried locally | 0.2.0, re-verified at **every** iroh pin move | Three upstream defects, one fatal. Fixing upstream is the named resolution. |
 | ACK promises "committed", not "on the platter" | 0.5.0 (Gate C) | The compaction floor is what makes it load-bearing. Re-run Gate A when it changes. |
 | Frame compression refused rather than bounded | whichever release first wants `zstd` | No decompressor exists, so it is not advertised. |
-| Only darwin/arm64 has a native transport | **pulled earlier — see Gate B** | Was 0.6.0/Gate D. Gate B check 2 cannot run without a second platform, so the LAN check now depends on it. |
+| Only darwin/arm64 has a native transport | **partly done — linux/amd64 landed for Gate B.** Windows and darwin/amd64 remain, at 0.6.0/Gate D | Was 0.6.0/Gate D, pulled forward because Gate B check 2 needed a second platform. linux/amd64 now has a derived link line, a static archive and its own checksum manifest. What it does *not* have: portability off the NixOS host that built it, or a byte-identical rebuild from a fresh clone (darwin has both). |
+| The linux archive's manifest is invisible to `allons doctor` | 0.1-c, with per-platform modules | `internal/packaging` reads exactly `checksums.json`, and that file is correctly the darwin one, so on any other platform `doctor` reports it describes `darwin_arm64` artifacts and verifies nothing local. `irohbuild -verify` does verify them. The manifest format is one-platform-per-file by construction, which is right — DESIGN.md §15.2 ships one Go module per platform — so this dissolves rather than needing a fix. |
+| No Rust floor is recorded beside the iroh pin | 0.1-c | iroh-ffi v1.1.0 requires rustc ≥ 1.91 and nothing in the repository says so. Found the slow way: nixpkgs 25.05's cargo 1.86 fails the build with 37 lines of version complaints. The two pins in `internal/irohbuild` are coupled to each other and now also to a toolchain minimum. |
 | Per-platform modules specified but not published | Gate D, before 0.6.0 | `go install` cannot produce a networked binary until CI publishes them. |
 | `MACOSX_DEPLOYMENT_TARGET` unpinned for the Rust build | Gate D | Every link warns. §15.3 already requires it pinned. |
 | `doctor` runs `quick_check`, never `integrity_check` | 0.6.0 | Lands with `doctor --rebuild`. |
@@ -110,11 +112,13 @@ A deferral takes a place in this timeline. It does not drop a feature, weaken a 
 
 0.1-b is where iroh-ffi on darwin/arm64 stops being an assumption. Three checks, in order: in-process loopback dial, two machines on a LAN, two machines across NATs.
 
-**Check 1 passes** (`docs/gate-b.md`). Checks 2 and 3 have not run.
+**Checks 1 and 2 pass** (`docs/gate-b.md`). Check 3 was removed from the gate — see the scoping decision below — and **was never run**, which is a different statement from passing and must not be read as one.
 
 **Scoping decision, taken by the project owner:** NAT traversal is **out of Gate B**. Proving iroh does hole punching is not this project's job — it is iroh's — and the cost of a Cloudflare-hosted peer to demonstrate it buys little. Local and LAN verification are sufficient. If NAT behaviour is ever wanted, host a peer and dial it from a laptop; do not treat it as a release gate.
 
-**Check 2 (LAN) is therefore the only one outstanding, and it is blocked on a build, not on hardware.** A LAN host is available at `ssh slate`. It is **Linux x86_64, with no cargo and Go 1.24.10** — below the 1.25 the framework requires. So check 2 needs, in order: a linux/amd64 iroh-ffi archive (which is the "only darwin/arm64" carried item above, pulled forward from 0.6.0), and Go 1.25+ on that host. Neither is hard; both are prerequisites, and neither was visible until the host was inspected.
+**Check 2 (LAN) has since passed.** It was blocked on a build rather than on hardware. The LAN host `ssh slate` is **Linux x86_64, NixOS, with no cargo and a system Go of 1.24.10** — below `go.mod`'s **1.26.0**, which is worth stating precisely because this line and `docs/handoff.md` both said "1.25+" and were stale before anyone read them. Both prerequisites were met on the host itself through one pinned `nix shell` (cargo 1.97.0 — iroh-ffi v1.1.0 requires rustc ≥ 1.91, so nixpkgs 25.05's cargo 1.86 is *not* enough — plus Go 1.26.5 and gcc): a linux/amd64 iroh-ffi archive with a **derived** link line, then the two-host check. Eleven criteria, five mutations, all five failing the check. `docs/gate-b.md` §1 and §4.9.
+
+That closes the "only darwin/arm64 has a native transport" carried item for the purpose that pulled it forward, and not further: the linux archive is built against nixpkgs glibc and has no demonstrated portability off that machine, and no byte-identical rebuild from a fresh clone. See the rows below.
 
 Because `sync` depends on `transport` interfaces only, a failure here delays 0.1.0 without invalidating anything in 0.0.x. Fallbacks in descending preference: pin an older iroh-ffi release; contribute the fix upstream; implement `transport` over `quic-go` with relay-only connectivity and no hole punching. Name the fallback before you need it. **No fallback has been taken.**
 

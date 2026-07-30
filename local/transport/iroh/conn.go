@@ -288,6 +288,35 @@ func (c *conn) Path() transport.PathInfo {
 	return c.observe(c.raw.Paths())
 }
 
+// PathAddr reports the remote transport address of the path currently carrying
+// c: `ip:port` for a direct path, the relay URL for a relayed one. ok is false
+// for a connection this package did not create and for one with no selected
+// path.
+//
+// [transport.PathInfo] deliberately does not carry an address. Nothing above the
+// transport may make a routing decision, and DESIGN.md §14.1 asks the UI for the
+// *kind* of path rather than for a socket — so the interface is right and this is
+// not a gap in it.
+//
+// It exists because "direct" and "direct over the LAN" are different claims, and
+// only the second one is Gate B's check 2. A host with a VPN or an overlay
+// interface satisfies [transport.PathDirect] over a tunnel exactly as well as it
+// does over the local subnet (docs/gate-b.md §1, criterion 2h). Naming the
+// address is the only way to tell those apart, so this is a diagnostic and a
+// check's instrument, not part of the transport contract.
+func PathAddr(c transport.Conn) (addr string, ok bool) {
+	ic, is := c.(*conn)
+	if !is {
+		return "", false
+	}
+	for _, p := range ic.raw.Paths() {
+		if p.IsSelected {
+			return p.RemoteAddr, true
+		}
+	}
+	return "", false
+}
+
 func (c *conn) pathPump() {
 	t := time.NewTicker(pathPoll)
 	defer t.Stop()

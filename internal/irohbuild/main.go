@@ -19,6 +19,15 @@
 //	go run ./internal/irohbuild            # build with the pinned versions
 //	go run ./internal/irohbuild -verify    # re-derive and check the checksums only
 //
+// It keys everything off runtime.GOOS/GOARCH and builds natively, so producing a
+// platform's artifacts means running it on that platform. Nothing here
+// cross-compiles: the whole value of the command is that the link line is
+// *derived* from the toolchain that built the archive (see [nativeLibs]), and a
+// cross build would be deriving one target's link line from another target's
+// rustc invocation. darwin/arm64 and linux/amd64 have both been run
+// (docs/gate-b.md §4.8); the artifacts they share are byte-identical and
+// [requireSharedMatch] fails the build if that ever stops being true.
+//
 // Two versions are pinned and they are coupled: uniffi-bindgen-go targets one
 // uniffi-rs minor version, so an iroh-ffi tag that moves to a newer uniffi than
 // the generator understands cannot be bound at all. That coupling is the single
@@ -57,7 +66,37 @@ const (
 	bindgenRepo = "https://github.com/NordSecurity/uniffi-bindgen-go"
 
 	irohFFIRepo = "https://github.com/n0-computer/iroh-ffi"
+
+	// manifestPlatform is the one platform whose checksum manifest keeps the
+	// plain `checksums.json` name. Every other platform's goes beside it as
+	// `checksums_<platform>.json`.
+	//
+	// This is a transitional wart and worth naming as one. `internal/packaging`
+	// reads exactly `checksums.json` and treats its `sha256` map as the complete
+	// set of files that must be present — so a single manifest covering two
+	// platforms has a missing artifact on every machine, because only one
+	// platform's archive is ever on disk. The format is one-platform-per-manifest
+	// by construction, which is right: DESIGN.md §15.2's shipping shape is one Go
+	// module per platform, each carrying its own `checksums.json`.
+	//
+	// Until those modules exist, the vendored tree stands in for exactly one of
+	// them, and this constant says which. The consequence, recorded in
+	// docs/gate-b.md: `allons doctor` on any other platform reads this manifest,
+	// correctly reports that it describes darwin_arm64 artifacts, and does not
+	// verify the local ones. `go run ./internal/irohbuild -verify` does.
+	//
+	// LEFT FOR v0.1-c: per-platform modules remove this entirely.
+	manifestPlatform = "darwin_arm64"
 )
+
+// manifestName is where this platform's checksum manifest lives, relative to the
+// destination package. See [manifestPlatform].
+func manifestName(platform string) string {
+	if platform == manifestPlatform {
+		return "checksums.json"
+	}
+	return "checksums_" + platform + ".json"
+}
 
 func main() {
 	var (
@@ -470,9 +509,71 @@ func rewriteGo(data []byte) ([]byte, error) {
 	return []byte(header + s), nil
 }
 
+// shared reports whether an artifact is one the destination package keeps a
+// single copy of across platforms: the generated Go and the C header. The archive
+// lives under lib/<platform>/ and the cgo file is named for its platform, so
+// those two are the per-platform ones and everything else is shared.
+func shared(rel string) bool {
+	rel = filepath.ToSlash(rel)
+	return !strings.HasPrefix(rel, "lib/") && !strings.HasPrefix(rel, "cgo_")
+}
+
+// requireSharedMatch fails if another platform's manifest records a different
+// digest for an artifact this package keeps one copy of.
+//
+// It is here because "the generated bindings are platform-independent" was an
+// assumption worth checking rather than believing. It happens to be true for
+// iroh-ffi v1.1.0 — a linux/amd64 run produces `bindings.go` and `iroh_ffi.h`
+// byte-for-byte identical to the darwin/arm64 ones (docs/gate-b.md §4.8) — and if
+// an upgrade ever makes it false, one vendored copy cannot serve both platforms
+// and the tree needs per-platform bindings. That is a change worth failing a
+// build over, not one to discover from a link error.
+func requireSharedMatch(out, platform string, files []artifact) error {
+	manifests, err := filepath.Glob(filepath.Join(out, "checksums*.json"))
+	if err != nil {
+		return err
+	}
+	mine := manifestName(platform)
+	for _, path := range manifests {
+		if filepath.Base(path) == mine {
+			continue
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		var m struct {
+			Platform string            `json:"platform"`
+			SHA256   map[string]string `json:"sha256"`
+		}
+		if err := json.Unmarshal(b, &m); err != nil {
+			return fmt.Errorf("reading %s: %w", filepath.Base(path), err)
+		}
+		for _, f := range files {
+			rel := filepath.ToSlash(f.rel)
+			if !shared(rel) {
+				continue
+			}
+			was, ok := m.SHA256[rel]
+			if !ok || was == digest(f.data) {
+				continue
+			}
+			return fmt.Errorf("%s differs between platforms: %s records %s for %s and a "+
+				"%s build produces %s. The destination package keeps one copy of it, so it "+
+				"cannot serve both — this needs per-platform bindings, not a rebuild",
+				rel, filepath.Base(path), was[:16], rel, platform, digest(f.data)[:16])
+		}
+	}
+	return nil
+}
+
 // install writes the artifacts, the checksum manifest DESIGN.md §15.1 asks for,
 // and the upstream tag.
 func install(out, platform string, files []artifact) error {
+	if err := requireSharedMatch(out, platform, files); err != nil {
+		return err
+	}
+
 	sums := map[string]string{}
 	for _, f := range files {
 		dst := filepath.Join(out, f.rel)
@@ -494,7 +595,7 @@ func install(out, platform string, files []artifact) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(out, "checksums.json"), append(manifest, '\n'), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(out, manifestName(platform)), append(manifest, '\n'), 0o644); err != nil {
 		return err
 	}
 	if err := os.WriteFile(filepath.Join(out, "version.txt"), []byte(irohFFITag+"\n"), 0o644); err != nil {
@@ -509,6 +610,7 @@ func install(out, platform string, files []artifact) error {
 	for _, k := range keys {
 		fmt.Fprintf(os.Stderr, "irohbuild: %s  %s\n", sums[k][:16], k)
 	}
+	fmt.Fprintf(os.Stderr, "irohbuild: recorded in %s\n", manifestName(platform))
 	return nil
 }
 

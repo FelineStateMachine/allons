@@ -34,6 +34,12 @@ func ParseTicket(t transport.Ticket) (transport.Addr, error) {
 	return transport.Addr{}, ErrUnavailable
 }
 
+// PathAddr reports nothing: this build creates no connections, so it holds none
+// whose address it could name. The signature exists in both builds so that a
+// caller compiles either way and learns the answer at run time, which is the
+// same arrangement [New] and [ParseTicket] keep.
+func PathAddr(c transport.Conn) (addr string, ok bool) { return "", false }
+
 // Available reports whether this build can open an endpoint. `allons doctor`
 // asks so it can say "built without networking" instead of reporting a
 // connection failure that has nothing to do with the network.

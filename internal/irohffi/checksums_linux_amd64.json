@@ -1,0 +1,11 @@
+{
+  "iroh_ffi_tag": "v1.1.0",
+  "uniffi_bindgen_go_tag": "v0.7.1+v0.31.0",
+  "platform": "linux_amd64",
+  "sha256": {
+    "bindings.go": "695d5d328a5670d4566ac88670909eda294780b73cc4371a31c3fbb4a4ef3592",
+    "cgo_linux_amd64.go": "1761376cf1d133408bdc130dbee7d849847c2650a2ff6fe3f31fb2a4c2667ff5",
+    "iroh_ffi.h": "29d887b5050a7aeb9cff6a986a018f03624f2f502285070cff407942ceee5b43",
+    "lib/linux_amd64/libiroh_ffi.a": "1332600405cb2cf14669522f4270d7acb05f33642b234a06554d3219f5cf73da"
+  }
+}

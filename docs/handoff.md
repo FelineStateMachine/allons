@@ -199,32 +199,46 @@ What actually caught real problems in this session:
 
 ---
 
-## 5. Gate B check 2, precisely
+## 5. Gate B: both remaining checks pass
 
-The project owner has **removed NAT traversal from the gate**: proving hole
-punching is iroh's job, and local plus LAN verification is sufficient. Do not
-treat NAT as a release blocker. (If it is ever wanted: host a peer, dial it from
-a laptop, and keep it out of the gate.)
+The project owner **removed NAT traversal from the gate**: proving hole punching
+is iroh's job, and local plus LAN verification is sufficient. Do not treat NAT as
+a release blocker, and do not read check 3 as passing — **it was never run.** (If
+it is ever wanted: host a peer, dial it from a laptop, and keep it out of the
+gate.)
 
-A LAN host exists at `ssh slate`. I inspected it: **Linux x86_64, no cargo, Go
-1.24.10** — below the 1.25 the framework requires. So check 2 needs, in order:
+**Check 2 (LAN) passes.** darwin/arm64 ↔ linux/amd64 on one subnet, eleven
+criteria declared before the run, five mutations each of which fails the check.
+`docs/gate-b.md` §1 has the criteria, §4.8 the linux archive, §4.9 the results and
+the mutations, and "Reproducing" the exact two-host invocation. Re-run
+independently before trusting it; it takes under a second once the binaries exist.
 
-1. A **linux/amd64 iroh-ffi archive.** This is the carried item "only darwin/arm64
-   has a native transport", pulled forward from 0.6.0 by this dependency.
-   `internal/irohbuild` builds darwin/arm64 from a pinned tag reproducibly; it
-   needs a linux/amd64 path, either cargo on the host or a cross toolchain.
-   **Do not hand-write the link line.** §15.1's own documented line for
-   darwin/arm64 was wrong in the way that links cleanly and panics at runtime
-   (missing CoreWLAN → an Objective-C class lookup fails, so there is no undefined
-   symbol). Derive it from `cargo rustc --print native-static-libs`, as the
-   darwin path does.
-2. **Go 1.25+ on slate.**
+What made it work, since the handoff you are reading previously listed these as
+open:
 
-Then two real hosts, two workspaces, a ticket across the wire, convergence by
-fingerprint, and `PathKind` asserted — mirroring
-`TestTwoAppsPairAndConvergeOverIroh` but across the network. Record it in
-`docs/gate-b.md` threshold-first, and update §5's verdict, which currently reads
-"Gate B as a whole is INCOMPLETE, not passed."
+- **The linux/amd64 archive is built natively on the host**, not cross-compiled,
+  because the whole value of `internal/irohbuild` is that the link line is
+  *derived* from the toolchain that built the archive. The derived line is
+  `-lgcc_s -lutil -lrt -lpthread -lm -ldl -lc`. Nothing was hand-written — §15.1's
+  own darwin sketch was wrong in the way that links cleanly and panics at runtime
+  (missing CoreWLAN → an Objective-C class lookup fails, so there is no undefined
+  symbol), and that is why deriving it is the process rather than a convenience.
+- **`slate` is NixOS.** Its system Go is 1.24.10 and it has no cargo, so
+  everything runs inside one `nix shell` at a pinned nixpkgs revision. Two traps:
+  `go.mod` requires **1.26.0**, not the "1.25+" this file and ROADMAP both used to
+  claim; and iroh-ffi v1.1.0 requires **rustc ≥ 1.91**, so nixpkgs 25.05's cargo
+  1.86 fails the build. Both are now recorded in ROADMAP's Carried forward table.
+
+Three things it does **not** establish, all in `docs/gate-b.md` and in ROADMAP:
+the linux archive's portability off the NixOS machine that built it, a
+byte-identical linux rebuild from a fresh clone, and anything at all about NAT.
+`allons doctor` also cannot verify the linux manifest, because
+`internal/packaging` reads only `checksums.json` — which is correctly the darwin
+one.
+
+And the gate is still not the release. 0.1.0's exit criterion is a design partner
+running a real tool across three of their own devices for two weeks. Two machines
+converging for 0.7 s is the gate.
 
 ---
 
