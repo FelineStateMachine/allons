@@ -86,14 +86,22 @@ from arrival order will be wrong after a peer comes back".
 
 **Found at** 0.0.3, and **measured at 0.0.4**, which changed its severity.
 **Was assigned to** 0.1-d, which could not close it and made it worse; see the
-note at the end. **Must now be resolved by 0.1.0**, before the first real
-networked catch-up ships. It blocks DESIGN.md §18 phase 4's exit criterion
-outright.
+note at the end. **Was assigned to 0.1.0**, which landed half of it.
+**The remaining half is 0.2.0's**, and it still blocks DESIGN.md §18 phase 4's
+exit criterion outright.
+
+**Status: the `Reducer` contract change has landed and it did not fix the
+number.** Reducers now report the rows they wrote (`local.Touched`), so a remote
+apply hands `Refresh` a precise changed set — measured at 18 entities for a
+64-operation batch, and proven by five mutations that each make a test fail.
+That was the fix this entry predicted. The prediction was wrong about the
+consequence, and the two halves are separated below because conflating them is
+what made a correct fix look like a complete one.
 
 A `StateProjection` gets the entities a transaction touched so it can refresh
 incrementally. A locally authored commit supplies them through `tx.Notify`. An
-operation arriving from a peer does not — nothing tells a reducer to call
-`Notify` for somebody else's operation — so `changed` is nil, and `Refresh`'s
+operation arriving from a peer did not — nothing told a reducer to call
+`Notify` for somebody else's operation — so `changed` was nil, and `Refresh`'s
 contract reads that as *recompute everything* (§7.5). Once per batch, over a
 table that is growing.
 
@@ -114,10 +122,68 @@ workspace" cannot be met with this path unchanged. See `docs/gate-a.md` §4.4.
 Nothing in 0.0.x is affected, because there is no networked catch-up yet. That
 is the only reason this is a deferral rather than a defect.
 
-The fix: reducers report the rows they touched, so `Refresh` receives a real
+~~The fix: reducers report the rows they touched, so `Refresh` receives a real
 changed-set on the remote path exactly as it already does on the local one. That
 is a change to the `Reducer` contract and therefore to every generated reducer,
-which is why it wants doing once and deliberately rather than patched around.
+which is why it wants doing once and deliberately rather than patched around.~~
+
+**Half a fix, and the wrong half to stop at.** The contract change is right, it
+is necessary, and it is done. It is not sufficient, and this entry asserted that
+it would be without checking. What it missed: *supplying* a changed set only
+helps if the projection's refresh is cheaper for having it, and the fixture's
+`TagFacets` is not. Measured, at a 40,000-operation backlog and batch=64:
+
+| | projection cost | per batch |
+|---|---:|---:|
+| before the contract change | 469.5 µs/op | 30.0 ms |
+| after it | **594 µs/op** | 38.0 ms |
+| after it, with the projection's own indexes | 394 µs/op | 25.2 ms |
+
+Two things in that table matter more than the direction.
+
+**The per-batch cost now varies with batch size** — 38.0 ms at 64 against 43.9 ms
+at 256, where before the change it was flat at 30.0 and 30.8. A cost that moves
+with the number of operations in the transaction is a cost that is reading the
+changed set. So the contract change is working; the table is not measuring its
+absence.
+
+**And the growth rate is unchanged.** 56.8 → 99 → 171 µs/op at batch=256 across
+10k/20k/40k, which is still linear in backlog and therefore still quadratic in
+total. The reason is the projection, not the framework: `TagFacets` recounts each
+*affected tag* from live state, the benchmark's workload uses 17 distinct tags
+(`inbox` plus `tag-0`…`tag-15`), and an average batch touches 13 of them. Thirteen
+of seventeen tags is most of a table that grows one row per operation, so
+"incremental" visits a linearly growing row set however precise the changed set
+is. Instrumented, at batch=64 over 40,000 operations: `avg_changed=18.0`,
+`avg_tags=13.0`, and `notes_tags` at 6,432 → 12,832 → 19,232 rows as the run
+proceeds.
+
+Indexes are worth having and are not the answer either. `Refresh`'s statements
+constrain `element` and `id`; every generated index is led by `workspace_id`; so
+both statements were `SCAN notes_tags` under `EXPLAIN QUERY PLAN`. Indexes led by
+the constrained column turn both into `SEARCH` and buy about 1.5x — 594 → 394
+µs/op — and leave the growth rate where it was. (An index led by `workspace_id`
+buys nothing at all, which cost one wrong measurement here before the plan was
+read rather than assumed. See the separate entry on `Refresh` having no workspace
+identifier: that is why no generated index can serve a projection.)
+
+**What actually closes this**, and it is 0.2.0's:
+
+- A `TagFacets` whose refresh is O(rows the transaction changed) rather than
+  O(rows carrying an affected tag). The shape is a projection-owned membership
+  table — one row per (tag, note) — with the count adjusted by the *membership*
+  delta. That stays idempotent, because membership is derived from state rather
+  than accumulated, and it stays rebuild-consistent, because the count is a
+  function of rows the projection itself owns. `examples/notes` has a scoped
+  refresh that measures flat (294 → 362 µs/op across a 40x backlog increase) on a
+  *growing* tag vocabulary, and still rising on a fixed one — which is the same
+  finding from the other direction: the cost follows notes-per-tag, not the
+  changed set.
+- A decision about what the Gate A workload should be. Seventeen tags over 40,000
+  operations means ~2,350 notes per tag, and that is not an unrealistic tag — an
+  `inbox` with thousands of notes in it is the ordinary case. So this is not a
+  benchmark artefact to be tuned away; it is the workload a real projection has
+  to survive, and the membership design is what survives it.
 
 An interim mitigation, if the contract change slips: skip state projections
 during a catch-up entirely and rebuild each once at the end. `RebuildProjections`
@@ -191,6 +257,107 @@ watching for full batches, or `Workspace.ApplyBatch` gaining an explicit
 "catch-up" variant that the adapter alone calls. Both are worse than the contract
 change, and both are cheaper than a partner's first cold join, so whoever owns this
 should choose deliberately rather than discover it under time pressure.
+
+---
+
+## A projection refresh cannot use any generated index
+
+**Found at** 0.2.0, measuring the `Reducer` contract change above — twice
+independently, which is the only reason it was believed the first time.
+**Must be resolved by** 0.2.0, with the quadratic entry above: it is half of why
+that entry's fix did not move the number.
+
+`StateProjection.Refresh(tx *sql.Tx, changed []local.EntityRef)` is handed a
+transaction and a list of entity references. **Neither carries a workspace
+identifier**, and `EntityRef` is `{Model, ID, Fields}` with nowhere to put one.
+
+Every generated index on a replicated table is led by `workspace_id`, because
+every generated *statement* binds it first — the schema is multi-workspace and
+DESIGN.md §6 scopes each row. A projection refresh cannot bind it, so it cannot
+seek any of them. Verified with `EXPLAIN QUERY PLAN` rather than inferred: the
+fixture's two refresh statements, which constrain `element` and `id`, both report
+
+```
+SCAN notes_tags USING COVERING INDEX notes_tags_live
+```
+
+where the index is `notes_tags(workspace_id, id, element) WHERE removed = 0`. A
+covering-index scan is cheaper than a table scan and it is still O(table).
+
+This is worse than it looks, for three reasons:
+
+- **It is silent.** The projection is correct. It is correct at O(table) per
+  transaction, and nothing in the framework says so — §5.1's promise of `EXPLAIN
+  QUERY PLAN` index advice in dev builds is itself a carried item, so the one
+  mechanism that would surface this does not exist yet.
+- **It applies to every application, not to the fixture.** Anyone who writes a
+  projection over a replicated table hits it, and the well-written projections hit
+  it hardest: a refresh that carefully scopes itself to the changed rows is
+  exactly the one whose `WHERE` clause cannot use the index.
+- **The workaround is a projection creating indexes on somebody else's table.**
+  Which works — `openProjections` re-runs `Migrate` on every open precisely so a
+  projection can add an index without a version bump — but it means the access
+  path for a table lives in a different file from the table, and it is discovered
+  by measurement rather than offered by the API.
+
+Three candidate fixes, in the order they should be considered:
+
+1. **`Refresh` gains the workspace id.** Most honest — the projection is being
+   refreshed *for* a workspace and currently cannot know which. It is a breaking
+   change to a signature DESIGN.md §7.5 prints, so it needs the same deliberation
+   the `Reducer` contract change got.
+2. **`EntityRef` gains a workspace.** Smaller blast radius, and it puts the scope
+   next to the id it scopes. But `EntityRef` is also the UI change-feed's
+   vocabulary, where it is not needed.
+3. **The generator emits a second index per side table, led by the element
+   column.** No signature changes, and it guesses which access path a projection
+   will want, which is the kind of guess that is wrong for half of them.
+
+Not harmless today, unlike most entries in this file: it is one of the two
+reasons a 1M-op cold join does not meet phase 4's ten-minute budget.
+
+---
+
+## A remote operation moves state and publishes no change event
+
+**Found at** 0.2.0, landing the `Reducer` contract change.
+**Must be resolved by** 0.2.0.
+
+DESIGN.md §7.4 prints the apply pipeline as nine steps, and step 9 is:
+
+```
+9. tx.Notify(topic_for(kind))
+```
+
+`tx.apply` implements steps 1 through 6 and does not implement step 9. The only
+callers of `tx.Notify` outside `local/tx.go` are generated repositories, which
+exist on the local path only. `w.publish` is fed exclusively from `tx.notices`.
+So a peer's operation reduces, moves materialized state, refreshes projections —
+and no fragment repaints.
+
+Verified by probe rather than by reading: subscribing to the bus and then
+authoring locally versus applying the same envelope remotely, the local commit
+published `local:items-changed` and the remote apply published nothing within
+500 ms.
+
+`local.TopicFor(table)` and `oplog.Header.Topic()` both exist for this and are
+otherwise unused outside tests, which is a fair sign of where the missing call
+was meant to go.
+
+The reason this is a deferral and not a same-commit fix: the mechanism is now
+*available* — the contract change above gives `tx.apply` an authoritative
+per-operation row set, so step 9 could publish with correct entity refs for free
+— but **whether a month's backlog should repaint fragments at all is a decision,
+not a bug fix.** `coalesceNotices` already reduces a batch to one event per topic,
+so the cost is bounded; §11.3's concern is a UI that is unusable *while* it
+updates. Choosing between "publish per batch during catch-up" and "publish only
+once catch-up completes" wants the same deliberation as the rest of 0.2.0, and
+guessing it inside a milestone about projection cost would be the wrong place to
+decide it.
+
+Harmless for a single-device workspace, which is every workspace that exists
+today. It stops being harmless the moment a design partner runs the two devices
+ROADMAP 0.1.0's exit criterion asks for.
 
 ---
 

@@ -69,7 +69,8 @@ func FuzzReducerApply(f *testing.F) {
 			// refusal also rolls back, which is the property that keeps a
 			// half-applied operation from existing.
 			_ = ws.Commit(ctx, func(tx *local.Tx) error {
-				return reducer.Apply(tx, h, payload)
+				_, err := reducer.Apply(tx, h, payload)
+				return err
 			})
 		}
 

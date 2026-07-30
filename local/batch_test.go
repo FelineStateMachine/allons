@@ -339,17 +339,23 @@ func (halfWayReducer) Kind() string          { return "test.half" }
 func (halfWayReducer) SchemaVersion() uint32 { return 1 }
 func (halfWayReducer) MinReadable() uint32   { return 1 }
 
-func (halfWayReducer) Apply(tx *Tx, h OpHeader, payload []byte) error {
+func (halfWayReducer) Apply(tx *Tx, h OpHeader, payload []byte) (Touched, error) {
 	if _, err := tx.Exec(
 		`INSERT INTO counters (workspace_id, replica_id, pos) VALUES (?, ?, 1)
 		 ON CONFLICT (workspace_id, replica_id) DO UPDATE SET pos = pos + 1`,
 		tx.WorkspaceID(), h.ReplicaID); err != nil {
-		return err
+		return TouchedRows(), err
 	}
 	if len(payload) == 1 && payload[0] == 1 {
-		return Reject(ReasonMalformedPayload, "this one refuses after writing")
+		// No rows: the savepoint takes the write above back, so after this
+		// operation the transaction holds nothing it wrote. tx.apply drops a
+		// failing reducer's report before recording it anyway, which is what makes
+		// the two answers indistinguishable from outside — the one that is not is
+		// a rejection *after* the reducer reported, and
+		// TestARejectedOperationDoesNotLeakItsRows covers that.
+		return TouchedRows(), Reject(ReasonMalformedPayload, "this one refuses after writing")
 	}
-	return nil
+	return TouchedRows(counterEntity(h.ReplicaID)), nil
 }
 
 // Redelivery is the normal case in a gossiping mesh, and op_id being a content

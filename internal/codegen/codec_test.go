@@ -248,10 +248,14 @@ func TestAMalformedPayloadIsRejectedByReason(t *testing.T) {
 
 	for kind, reducer := range gen.Schema().Reducers {
 		err := ws.Commit(context.Background(), func(tx *local.Tx) error {
-			return reducer.Apply(tx, local.OpHeader{
+			// The report on a failure path is discarded here deliberately: a
+			// reducer that refused wrote nothing, and what it claims to have
+			// touched is not the subject of this test.
+			_, err := reducer.Apply(tx, local.OpHeader{
 				WorkspaceID: ws.ID(),
 				Kind:        kind,
 			}, []byte{0xff, 0xff, 0xff})
+			return err
 		})
 		var reject *local.RejectError
 		if !asReject(err, &reject) {

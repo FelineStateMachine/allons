@@ -39,12 +39,62 @@ type Reducer interface {
 	// (DESIGN.md §10.2).
 	MinReadable() uint32
 
-	// Apply reduces the payload into materialized state inside tx. It is
-	// called for local and remote operations alike, and it may be called
-	// again for an operation already applied — the merge comparison makes a
-	// re-apply a no-op rather than a duplicate effect.
-	Apply(tx *Tx, h OpHeader, payload []byte) error
+	// Apply reduces the payload into materialized state inside tx, and reports
+	// the rows it wrote. It is called for local and remote operations alike,
+	// and it may be called again for an operation already applied — the merge
+	// comparison makes a re-apply a no-op rather than a duplicate effect.
+	//
+	// The report is not optional and it is not advisory: it is the only thing
+	// that tells a state-derived projection what to refresh. See Touched for
+	// why it is a return value.
+	Apply(tx *Tx, h OpHeader, payload []byte) (Touched, error)
 }
+
+// Touched is a reducer's report of which materialized rows its Apply wrote.
+//
+// It exists because a state-derived projection can only refresh incrementally
+// if something says what changed, and on the remote path nothing else can. A
+// generated repository calls tx.Notify for a write the local user made; there
+// is no repository call behind a peer's operation. Until reducers reported,
+// StateProjection.Refresh was handed an empty set on every remote apply and its
+// contract reads that as *recompute everything* — once per transaction, over a
+// growing table. That is what made catch-up quadratic: 469 µs/op at a 40,000
+// operation backlog, extrapolating to about 90 minutes against DESIGN.md §18
+// phase 4's ten-minute budget (docs/gate-a.md §4.4, §7.1).
+//
+// It is a return value rather than a method on Tx for one reason. A reducer
+// that forgot to call a method would leave a projection quietly stale, and
+// quietly stale derived data is found by a user rather than by a test. A return
+// value cannot be forgotten — omitting it does not compile — and its zero value
+// is the conservative answer rather than the dangerous one: it means "I did not
+// enumerate what I wrote", which costs a full recompute and is never wrong.
+type Touched struct {
+	rows []EntityRef
+
+	// known distinguishes "I wrote nothing" from "I did not enumerate". Both
+	// are legitimate and they mean opposite things to a projection, so the
+	// difference cannot live in the length of a slice.
+	known bool
+}
+
+// TouchedRows reports exactly the rows the reducer wrote. Called with no
+// arguments it reports that the operation wrote none — a different statement
+// from not knowing, and the right one for a merge whose clock comparison lost.
+//
+// Used by generated code.
+func TouchedRows(rows ...EntityRef) Touched {
+	return Touched{rows: rows, known: true}
+}
+
+// TouchedEverything is the report of a reducer that cannot enumerate what it
+// wrote. `data.purge` sweeping rows across every model is the case the frozen
+// vocabulary already names, and its reducer arrives at 0.5.0.
+//
+// It is also the zero value, so a reducer that reports carelessly costs a full
+// recompute rather than a stale projection.
+//
+// Used by generated code.
+func TouchedEverything() Touched { return Touched{} }
 
 // OpHeader is the envelope without its payload: what a reducer, an
 // authorization policy, and a projection need.

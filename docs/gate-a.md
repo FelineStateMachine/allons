@@ -129,8 +129,8 @@ within 0.5 MiB across every configuration. Peak resident 39–48 MiB, i.e. a
 property of the 8,192-envelope generation chunk and not of the backlog, which is
 what the chunking was for.
 
-**The curve turns over, and 256 is on the wrong side of it.** 1 → 16 buys 26%,
-16 → 64 buys another 6%, and 64 → 256 *loses* 14%. The WAL column is the tell:
+~~**The curve turns over, and 256 is on the wrong side of it.** 1 → 16 buys 26%,
+16 → 64 buys another 6%, and 64 → 256 *loses* 14%.~~ The WAL column is the tell:
 a 256-operation transaction leaves 8.2 MiB of WAL against 5.0 at 64, because it
 dirties more pages than the 2 MiB page cache (§2) holds and the pager spills
 them mid-transaction instead of writing them once at commit.
@@ -138,9 +138,59 @@ them mid-transaction instead of writing them once at commit.
 This was worth measuring rather than assuming. The four sizes were chosen so the
 `MaxOpsPerBatch = 256` default from §16.1 would be "either justified or revealed
 as wrong", and it is revealed as wrong — on *both* axes, which is the unusual
-part. **64 is 16% faster and holds the write lock a quarter as long**: 15 ms per
+part. ~~**64 is 16% faster and holds the write lock a quarter as long**: 15 ms per
 batch against 70 ms. There is no trade here to balance, so §7 recommends the
-change.
+change.~~
+
+#### 4.1a Re-measured, and the 16% does not reproduce
+
+The throughput half of the paragraph above is **withdrawn**. It was flagged as
+unreproducible by the project owner, re-run here, and it does not hold.
+
+`-bench 'GateACatchUp/batch=(64|256)/projections=off' -benchtime=1x -count=3
+-gate.ops=1000000`. Machine as §2. Load average 4.7–6.3 throughout: no other
+build, test or agent work of this project was running, but this is a desktop
+session with a browser and chat applications open, not a dedicated quiet host.
+Stating that rather than the word "idle", because the word is what let the
+original figure stand.
+
+| batch | ops/s, three runs | wall time for 1M | WAL | spread |
+|---:|---|---|---:|---|
+| 64 | 3,755 / 3,917 / 3,912 | 4m26s / 4m15s / 4m16s | 5.0 MiB | ±2.1% |
+| 256 | 3,962 / 4,014 / 4,001 | 4m12s / 4m09s / 4m10s | 8.1–8.2 MiB | ±0.7% |
+
+**256 is 2–3% faster than 64, not 16% slower**, and the difference is the same
+order as the spread. Dropping the first batch=64 run as cold leaves 1.9%. There is
+no turnover in the curve at these two sizes; there is a tie.
+
+Everything else in §4.1 reproduces *exactly*, which is what makes the throughput
+disagreement worth trusting rather than dismissing as a different machine:
+
+| | §4.1 | re-run |
+|---|---|---|
+| database on disk | 1,006 MiB, ~1,060 B/op | 1,005.7 MiB, 1,060 B/op (1,063 at 256) |
+| WAL at 64 / at 256 | 5.0 / 8.2 MiB | 5.0 / 8.1–8.2 MiB |
+| peak resident | 39–48 MiB | 48.1 MiB |
+
+So the pager-spill mechanism the WAL column describes is real and is *not* what
+sets throughput here.
+
+**The write-lock half of the claim stands.** It was not re-measured directly, but
+it follows from these numbers: 64 operations at 3,912 ops/s is **16.4 ms** of lock
+hold per batch, and 256 at 4,001 ops/s is **64 ms**. That is the quarter §4.1
+claimed, and T2's 100 ms ceiling is met at both sizes.
+
+**T1 is met at both sizes** — 3,900+ ops/s against a 1,667 ops/s threshold — so
+nothing about Gate A's verdict changes. What changes is §7: its recommendation
+rested on "both directions favour 64, so there is no trade to weigh", and with the
+throughput advantage gone, the write-lock hold is the *only* argument for it. §7.2
+withdraws it for an unrelated and stronger reason, so the two agree, but they
+agree by accident and this is the honest reason.
+
+**Batch sizes 1 and 16 were not re-run.** The contested claim was 64 against 256
+and running four sizes at three counts each is two hours of machine time for a
+question nobody asked. The 1 → 16 → 64 part of the curve is therefore still §4.1's
+single-machine figure and should be treated as such.
 
 **Even the unbatched path clears the gate.** `batch=1` is one transaction and one
 WAL commit per operation, which is what `Workspace.Apply` did before
@@ -200,11 +250,20 @@ hour and a half, against a ten-minute budget. So this is not a rounding error to
 be optimised later; it is the one thing measured here that fails.
 
 It is a **read-model** defect, not a storage one, and the distinction is the
-whole reason the two dimensions were measured separately. The fix is the one
+whole reason the two dimensions were measured separately. ~~The fix is the one
 already named in `docs/deferred.md`: reducers report the rows they touched, so
 `Refresh` receives a real changed-set on the remote path as it already does on
 the local one. That is a change to the `Reducer` contract and therefore to every
-generated reducer, which is why it wants doing once and deliberately.
+generated reducer, which is why it wants doing once and deliberately.~~
+
+**That fix has landed and this defect is still open. See §7.2.** Reducers do now
+report the rows they touched, and the changed set a remote apply supplies is
+precise. The per-operation cost still grows with backlog, because the projection
+recounts each *affected tag* over a table that grows one row per operation and an
+average batch affects 13 of the workload's 17 tags. The empty changed set was
+real, and it was not the binding constraint. Nothing in this section was wrong
+about *what* was measured; the sentence struck through above was wrong about what
+would follow from fixing it.
 
 ### 4.5 A note on how batch=256 was obtained
 
@@ -293,6 +352,14 @@ seconds rather than minutes, so the gate stays runnable without being a tax.
 quarter as long — 15 ms per batch against 70 ms. Both directions favour it, so
 there is no trade to weigh, which is rare enough to act on.
 
+> **Both halves of that sentence have since been overtaken, and the
+> recommendation is withdrawn twice over.** §4.1a re-measures the throughput
+> advantage at 2–3% *against* 64 rather than 16% for it, so "both directions
+> favour it" is no longer true. §7.2 withdraws the recommendation on the read
+> model's numbers, which is the stronger reason. The rest of this section is kept
+> as written because the reasoning it records is still the reasoning that was
+> acted on, and §7.1 and §7.2 are the corrections.
+
 The cause is visible in the WAL column: a 256-operation transaction dirties more
 pages than the 2 MiB page cache holds, so the pager spills mid-transaction
 rather than writing once at commit. It is a property of this page-size and
@@ -347,10 +414,77 @@ is why 0.1-d's `MaxApplyBatch = 64` is **left alone** rather than reverted:
 - 256 finishes the catch-up in half the wall-clock time: 12.4 s against 26.5 s at
   40,000 operations, so it holds the lock far less in total.
 
-Both are defensible and neither is right. The trade only exists because remote
+~~Both are defensible and neither is right. The trade only exists because remote
 apply recomputes everything, and it disappears entirely when the `Reducer`
 contract change lands — at which point 64 wins on every axis and this
-recommendation should be reinstated for both constants.
+recommendation should be reinstated for both constants.~~
+
+### 7.2 The contract change landed, and the recommendation is still withdrawn
+
+**The prediction in the struck-through paragraph was wrong, and this section is
+what replaces it.** Reducers now report the rows they wrote, so a remote apply
+hands `Refresh` a precise changed set — 18 entities for a 64-operation batch,
+instrumented. The trade did **not** disappear.
+
+Re-measured, `-benchtime=1x -count=2`, load average 2.6–3.4, no other agents
+running. Both columns are this build; §7.1's column is kept beside them:
+
+| backlog | batch | §7.1, before | after | after, indexed |
+|---:|---:|---:|---:|---:|
+| 10,000 | 256 | 42.1 µs/op | 56.8 | 49.6 |
+| 10,000 | 64 | 104.4 µs/op | 142.2 | 111.5 |
+| 20,000 | 256 | 72.1 µs/op | 99.0 | 83.6 |
+| 20,000 | 64 | 194.7 µs/op | 275.3 | 198.0 |
+| 40,000 | 256 | 120.2 µs/op | 171.4 | 139.0 |
+| 40,000 | 64 | **469.5 µs/op** | **594.3** | **393.6** |
+
+**256 is still about 3x cheaper than 64 on the projection axis at every backlog,
+so §7's recommendation to lower `Limits.MaxOpsPerBatch` is not reinstated, and
+`sync.MaxApplyBatch` stays at 64 for the same reason as before** — shorter
+individual stalls against roughly half the total wall clock. The trade §7.1
+describes is intact.
+
+Three things about that table need saying plainly.
+
+**It got worse, and the comparison is defensible.** §7.1 warns that its absolute
+throughputs are not comparable to §4.1's, and the same caution applies in reverse
+here — except that this run's *no-projection* baselines came out 15–25% **faster**
+than §7.1's overall figures, so the machine was quieter, not busier. A quieter
+machine producing a higher per-operation projection cost is evidence about the
+code rather than about the machine. The direction is reliable; the exact ratio is
+not.
+
+**Why it got worse is measured, not guessed.** Before, a refresh was one
+whole-table aggregate with a `GROUP BY`, once per transaction. Now it is one
+aggregate *per affected tag*, and an average batch affects 13 of the workload's 17
+distinct tags (`inbox` plus `tag-0`…`tag-15`). Thirteen passes cost more than one.
+The per-*batch* cost is the tell: it was flat at 30.0 ms (batch=64) and 30.8 ms
+(batch=256) before, and is now 38.0 ms and 43.9 ms — a cost that moves with the
+number of operations in the transaction is a cost that is reading the changed set.
+So the contract change is working. It is being spent on the wrong shape of
+refresh.
+
+**The growth rate is unchanged, so the quadratic is not fixed.** 56.8 → 99.0 →
+171.4 µs/op across 10k/20k/40k at batch=256 is still linear in backlog.
+`notes_tags` grows one row per operation (6,432 → 12,832 → 19,232 rows,
+instrumented mid-run) and 13 of 17 tags is most of it, so an "incremental" refresh
+still visits a linearly growing row set however precise the changed set is. The
+remaining work is a projection design that is O(rows changed) rather than O(rows
+carrying an affected tag) — see `docs/deferred.md`.
+
+The **indexed** column is a projection-owned experiment, not this build's default:
+three indexes led by the column each statement constrains
+(`notes_tags(element, workspace_id, id) WHERE removed = 0`,
+`notes_tags(id, element)`, `tag_facets(tag)`). It buys about 1.5x at 40k/64 and
+changes no growth rate. Worth recording for two reasons. Under `EXPLAIN QUERY
+PLAN` the unindexed statements are `SCAN notes_tags USING COVERING INDEX
+notes_tags_live` — a *scan*, because that index is led by `workspace_id` and a
+projection refresh has no workspace identifier to bind, which is now its own
+entry in `docs/deferred.md`. And an index led by `workspace_id` instead of by
+`element` buys **nothing measurable**, which is one wrong measurement this
+document owes its own method: the first attempt here used that column order,
+reported "indexes do not help", and was corrected only by reading the query plan
+rather than trusting the timing.
 
 `Limits.MaxOpsPerBatch` therefore stays at 256. Lowering it would impose the 4x
 projection penalty on direct `ApplyBatch` callers, who are not the ones with a

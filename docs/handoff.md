@@ -84,45 +84,87 @@ with a link probe and names the fix.
 
 ## 3. Do this first
 
-**The quadratic state-projection recompute.** It is the largest known defect, it
-is measured, and `ROADMAP.md` now assigns it to 0.2.0 where it blocks §18 phase 4
-outright.
+**The quadratic state-projection recompute — half fixed, and the remaining half
+is the interesting half.**
 
-A `StateProjection` gets the rows a transaction touched so it can refresh
-incrementally. A locally authored commit supplies them via `tx.Notify`. An
-operation arriving from a peer does not, so `changed` is nil and `Refresh`'s
-contract reads that as *recompute everything* — once per transaction, over a
-growing table.
+The `Reducer` contract change this section used to ask for has landed. Reducers
+report the rows they wrote (`local.Touched`), so a remote apply hands
+`StateProjection.Refresh` a precise changed set instead of an empty one. That is
+real: 18 entities for a 64-operation batch, instrumented, and five separate
+mutations each make a test fail.
 
-Measured (`BenchmarkGateAProjectionsByBatch`), at a 40,000-operation backlog:
+**It did not fix the number, and that is the thing to understand before you touch
+this.** Re-measured (`BenchmarkGateAProjectionsByBatch`, `-count=2`, load average
+2.6–3.4) at a 40,000-operation backlog:
 
-| batch | projection cost | catch-up |
-|---:|---:|---:|
-| 256 | 120.2 µs/op | 12.4 s |
-| 64 | 469.5 µs/op | 26.5 s |
+| batch | before | after | growth rate |
+|---:|---:|---:|---|
+| 256 | 120.2 µs/op | 171.4 µs/op | unchanged, still linear in backlog |
+| 64 | 469.5 µs/op | 594.3 µs/op | unchanged |
 
-The per-*batch* cost is ~30 ms at **both** sizes. It is a fixed cost per
-transaction, so no batch size fixes this — a smaller batch just buys more
-recomputes. That is why `docs/gate-a.md` §7's recommendation to lower
-`Limits.MaxOpsPerBatch` was **withdrawn**, and why `sync.MaxApplyBatch` is left at
-64 despite being slower end-to-end: shorter individual stalls against half the
-total wall clock is a real trade, and it disappears entirely once this is fixed.
+Two measurements explain the whole of it, and both are in `docs/gate-a.md` §7.2:
 
-The fix is that reducers report the rows they touched — a change to the `Reducer`
-contract, therefore to every generated reducer and to the generator. Do it once,
-deliberately. Two things to know before you start:
+- `avg_changed = 18.0` per 64-operation batch. The changed set is precise. The
+  contract change works.
+- `avg_tags = 13.0`, out of the workload's **17** distinct tag values, over a
+  `notes_tags` table that grows one row per operation. The fixture projection
+  recounts each affected tag from live state, so thirteen of seventeen tags is
+  most of a linearly growing table — and "incremental" visits a linearly growing
+  row set however precise the changed set is.
 
-- The interim mitigation (skip projections during catch-up, `RebuildProjections`
-  once at the end) **cannot be expressed at the `sync.Log` seam**: `Apply` receives
-  envelopes and no session context, deliberately. The "this is a catch-up" signal
-  has to be inferred inside `local`.
-- When you change it, re-run `BenchmarkGateAProjectionsByBatch` at both batch
-  sizes and reinstate `gate-a.md` §7 for both constants if the numbers say so.
+The per-*batch* cost is the tell that it is not the changed set any more: it was
+flat at ~30 ms at both batch sizes before, and now moves with batch size (38.0 ms
+at 64, 43.9 ms at 256). A cost that varies with operations-per-transaction is a
+cost that is reading what it was told.
 
-Also re-measure `gate-a.md` §4.1 on an **idle** machine. My run did not reproduce
-its 16% advantage for batch=64, and I could not explain the difference; subagents
-were running concurrently. The projection ratios above are within-run and solid;
-the absolute throughputs are not comparable.
+**`gate-a.md` §7 was NOT reinstated, and the numbers are why.** 256 remains about
+3x cheaper than 64 on the projection axis at every backlog, so the §7.1 trade is
+intact and both constants stay where they are.
+
+### What closes it
+
+A projection whose refresh is O(rows the transaction changed) rather than O(rows
+carrying an affected tag). The shape: a projection-owned membership table, one row
+per (tag, note), with the count adjusted by the **membership** delta — idempotent
+because membership is derived from state rather than accumulated, and
+rebuild-consistent because the count is a function of rows the projection owns.
+`examples/notes` now has a scoped refresh that measures **flat** (294 → 362 µs/op
+across a 40x backlog increase) on a growing tag vocabulary and still rising on a
+fixed one, which is the same finding from the other side: cost follows
+notes-per-tag, not the changed set.
+
+Two things you will hit immediately, both now in `docs/deferred.md`:
+
+- **No projection refresh can use any generated index.** `Refresh` gets a
+  `*sql.Tx` and `[]EntityRef`, neither of which carries a workspace identifier,
+  and every generated index is led by `workspace_id`. `EXPLAIN QUERY PLAN` says
+  `SCAN` for a correctly-scoped refresh. Read the plan; do not trust the timing —
+  an index led by `workspace_id` buys nothing, and believing otherwise cost this
+  document one wrong measurement that is recorded rather than removed.
+- **The interim mitigation still cannot be expressed at the `sync.Log` seam.**
+  `Apply` receives envelopes and no session context, deliberately, so a "this is a
+  catch-up" signal has to be inferred inside `local`. It was offered to the
+  project owner alongside the two other options and **not** chosen, because it
+  trades DESIGN.md §7.5's co-transactionality during catch-up.
+
+### The §4.1 re-measurement: the 16% is gone
+
+Asked for because the previous session could not reproduce §4.1's 16% throughput
+advantage for batch=64. Re-run at 1M operations, three counts per size, both sizes
+projections-off. **It does not reproduce.** 64 comes out 2–3% *slower* than 256 —
+3,912 against 4,001 ops/s — which is the same order as the spread, so the two are
+tied and there is no turnover in the curve at these sizes.
+
+Worth knowing why that is believable rather than a different machine: the database
+size (1,005.7 MiB, 1,060 B/op), the WAL asymmetry (5.0 MiB at 64 against 8.1 at
+256) and peak resident (48.1 MiB) all reproduce *exactly*. Only the throughput
+ordering differs. The write-lock half of §4.1's claim does stand — 16.4 ms per
+batch at 64 against 64 ms at 256 — and T1 and T2 are met at both sizes, so Gate
+A's verdict is unchanged.
+
+Recorded in `docs/gate-a.md` §4.1a, with the original left struck through rather
+than deleted. Batch sizes 1 and 16 were **not** re-run; that part of the curve is
+still a single-machine figure.
 
 ---
 

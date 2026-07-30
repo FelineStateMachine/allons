@@ -38,19 +38,29 @@ func (counterReducer) Kind() string          { return "test.inc" }
 func (counterReducer) SchemaVersion() uint32 { return 1 }
 func (counterReducer) MinReadable() uint32   { return 1 }
 
-func (counterReducer) Apply(tx *local.Tx, h local.OpHeader, payload []byte) error {
+func (counterReducer) Apply(tx *local.Tx, h local.OpHeader, payload []byte) (local.Touched, error) {
 	if len(payload) != 8 {
-		return local.Reject("malformed_payload", "want 8 bytes")
+		return local.TouchedRows(), local.Reject("malformed_payload", "want 8 bytes")
 	}
 	var n int64
 	for _, b := range payload {
 		n = n<<8 | int64(b)
 	}
-	_, err := tx.Exec(
+	if _, err := tx.Exec(
 		`INSERT INTO counters (workspace_id, replica_id, pos) VALUES (?, ?, ?)
 		 ON CONFLICT (workspace_id, replica_id) DO UPDATE SET pos = pos + excluded.pos`,
-		tx.WorkspaceID(), h.ReplicaID, n)
-	return err
+		tx.WorkspaceID(), h.ReplicaID, n); err != nil {
+		return local.TouchedRows(), err
+	}
+	// Exactly the row written. Sync is the path the report exists for: there is no
+	// repository call behind a peer's operation, so a reducer that did not report
+	// would leave every state projection on this replica recomputing from scratch
+	// once per batch (DESIGN.md §7.5).
+	var id local.ID
+	copy(id[:], h.ReplicaID[:])
+	return local.TouchedRows(local.EntityRef{
+		Model: "counters", ID: id, Fields: []string{"pos"},
+	}), nil
 }
 
 func encodeInc(n int64) []byte {

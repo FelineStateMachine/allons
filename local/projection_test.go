@@ -33,9 +33,9 @@ func (tagReducer) Kind() string          { return "test.tag" }
 func (tagReducer) SchemaVersion() uint32 { return 1 }
 func (tagReducer) MinReadable() uint32   { return 1 }
 
-func (tagReducer) Apply(tx *Tx, h OpHeader, payload []byte) error {
+func (tagReducer) Apply(tx *Tx, h OpHeader, payload []byte) (Touched, error) {
 	if len(payload) < 16 {
-		return Reject(ReasonMalformedPayload, "want a 16-byte id and a tag")
+		return TouchedRows(), Reject(ReasonMalformedPayload, "want a 16-byte id and a tag")
 	}
 	var id ID
 	copy(id[:], payload[:16])
@@ -46,13 +46,19 @@ func (tagReducer) Apply(tx *Tx, h OpHeader, payload []byte) error {
 		 ON CONFLICT (workspace_id, id) DO UPDATE SET tag = excluded.tag, hlc = excluded.hlc
 		 WHERE excluded.hlc > items.hlc`,
 		tx.WorkspaceID(), id, tag, int64(h.HLC)); err != nil {
-		return err
+		return TouchedRows(), err
 	}
-	// Reducers are not obliged to report what they touched, but one that does
-	// is what lets a state projection refresh incrementally instead of
-	// recomputing (DESIGN.md §7.5).
-	tx.Notify("local:items-changed", EntityRef{Model: "items", ID: id, Fields: []string{"tag"}})
-	return nil
+	// The report, and only the report. A reducer does not call tx.Notify — the
+	// generated *repository* does, on the local path, for the UI's change feed —
+	// and the two are separate channels on purpose: a peer's operation has no
+	// repository call behind it, so the change feed is silent for it and the
+	// projection input must not be (DESIGN.md §7.5).
+	//
+	// This reducer notified until 0.1-f, and it was harmless there and actively
+	// misleading here: with a reducer feeding both channels, a projection refresh
+	// that read the notices would look exactly like one that read the report, and
+	// every test in this package would pass against the defect.
+	return TouchedRows(EntityRef{Model: "items", ID: id, Fields: []string{"tag"}}), nil
 }
 
 func tagPayload(id ID, tag string) []byte { return append(append([]byte{}, id[:]...), tag...) }

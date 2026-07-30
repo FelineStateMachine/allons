@@ -41,12 +41,23 @@ func (counterReducer) Kind() string          { return "test.inc" }
 func (counterReducer) SchemaVersion() uint32 { return 1 }
 func (counterReducer) MinReadable() uint32   { return 1 }
 
-func (counterReducer) Apply(tx *local.Tx, h local.OpHeader, payload []byte) error {
-	_, err := tx.Exec(
+func (counterReducer) Apply(tx *local.Tx, h local.OpHeader, payload []byte) (local.Touched, error) {
+	if _, err := tx.Exec(
 		`INSERT INTO counters (workspace_id, replica_id, pos) VALUES (?, ?, 1)
 		 ON CONFLICT (workspace_id, replica_id) DO UPDATE SET pos = pos + 1`,
-		tx.WorkspaceID(), h.ReplicaID)
-	return err
+		tx.WorkspaceID(), h.ReplicaID); err != nil {
+		return local.TouchedRows(), err
+	}
+	// The one row written, named as a generated reducer names one. The table is
+	// keyed by replica rather than by an entity id, so the leading half of the
+	// replica identifier stands in for one; what matters is that the report is a
+	// specific row and not the table, because that is the only thing a state
+	// projection can refresh incrementally from (DESIGN.md §7.5).
+	var id local.ID
+	copy(id[:], h.ReplicaID[:])
+	return local.TouchedRows(local.EntityRef{
+		Model: "counters", ID: id, Fields: []string{"pos"},
+	}), nil
 }
 
 // activity is an op-derived projection: it sees every operation in the order this

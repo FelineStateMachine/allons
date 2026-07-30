@@ -86,10 +86,19 @@ func (w *workspaceImpl) drainQuarantine(ctx context.Context) (int, error) {
 		}
 
 		err := w.commit(ctx, func(tx *Tx) error {
-			if err := reducer.Apply(tx, headerFrom(env), env.Payload); err != nil {
+			touched, err := reducer.Apply(tx, headerFrom(env), env.Payload)
+			if err != nil {
 				return err
 			}
-			_, err := tx.Exec(
+			// The drain reduces outside tx.apply — the operation is already in
+			// the log and steps 1 to 3 have all been settled — so the two things
+			// tx.apply would have done for the read model are done here. Without
+			// them a drained operation moves materialized state and leaves every
+			// state-derived projection behind it, which is the same defect as the
+			// remote path had and would be invisible for the same reason.
+			tx.record(touched)
+			tx.applied++
+			_, err = tx.Exec(
 				`UPDATE ops SET applied = 1 WHERE op_id = ?`, OpID(env.OpID))
 			return err
 		})

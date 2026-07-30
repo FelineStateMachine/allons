@@ -612,6 +612,13 @@ import (
 // already landed, so every statement here is idempotent, commutative, and
 // associative, which is the definition of convergence for these types.
 //
+// Every Apply returns what it wrote. On the local path a repository also reports
+// the same rows through tx.Notify, but there is no repository call behind a peer's
+// operation — so without the report a state-derived projection would be handed an
+// empty set on every remote apply, and its contract reads that as *recompute
+// everything*. That is what made catch-up quadratic, and it is why the report is a
+// return value: forgetting it does not compile (see local.Touched).
+//
 // Determinism is a hard requirement (DESIGN.md §19.1): no wall clock, no
 // randomness, no map iteration reaching the output, no floating-point
 // comparison. Everything ordered here is ordered by the payload's own sequence
@@ -704,18 +711,22 @@ func (r createReducer) MinReadable() uint32 { return r.minReadable }
 // compares clocks. Two replicas cannot concurrently create one entity — that
 // would need them to have chosen the same identifier — so the only way this runs
 // twice for one id is redelivery, which the comparison absorbs.
-func (r createReducer) Apply(tx *local.Tx, h local.OpHeader, payload []byte) error {
+//
+// The row it reports is the entity itself, even for a create carrying no fields:
+// materializeStmt wrote a row, so a projection keyed on this model has something
+// new to account for.
+func (r createReducer) Apply(tx *local.Tx, h local.OpHeader, payload []byte) (local.Touched, error) {
 	p, err := DecodePayload(payload)
 	if err != nil {
-		return local.Reject(local.ReasonMalformedPayload, err.Error())
+		return local.TouchedEverything(), local.Reject(local.ReasonMalformedPayload, err.Error())
 	}
 	if err := merge(tx, h, p); err != nil {
-		return err
+		return local.TouchedEverything(), err
 	}
 {{if .CreatedStmt}}	if _, err := tx.Exec(createdStmt, int64(h.HLC), h.WorkspaceID, p.ID, int64(h.HLC)); err != nil {
-		return fmt.Errorf("{{.Package}}: merge the creation clock: %w", err)
+		return local.TouchedEverything(), fmt.Errorf("{{.Package}}: merge the creation clock: %w", err)
 	}
-{{end}}	return nil
+{{end}}	return local.TouchedRows(local.EntityRef{Model: table, ID: p.ID, Fields: {{if .Ops}}touchedFields(p){{else}}nil{{end}}}), nil
 }
 
 // updateReducer applies ` + "`" + `{{.KindUpdate}}` + "`" + `.
@@ -735,12 +746,15 @@ func (r updateReducer) MinReadable() uint32 { return r.minReadable }
 // It materializes the row first, exactly as the create does: delivery order is
 // not causal order, and an update whose create has not arrived yet must land on
 // something rather than be dropped (DESIGN.md §7.4).
-func (r updateReducer) Apply(tx *local.Tx, h local.OpHeader, payload []byte) error {
+func (r updateReducer) Apply(tx *local.Tx, h local.OpHeader, payload []byte) (local.Touched, error) {
 	p, err := DecodePayload(payload)
 	if err != nil {
-		return local.Reject(local.ReasonMalformedPayload, err.Error())
+		return local.TouchedEverything(), local.Reject(local.ReasonMalformedPayload, err.Error())
 	}
-	return merge(tx, h, p)
+	if err := merge(tx, h, p); err != nil {
+		return local.TouchedEverything(), err
+	}
+	return local.TouchedRows(local.EntityRef{Model: table, ID: p.ID, Fields: {{if .Ops}}touchedFields(p){{else}}nil{{end}}}), nil
 }
 {{if .OpTombstone}}
 // deleteReducer applies ` + "`" + `{{.KindDelete}}` + "`" + `.
@@ -762,23 +776,25 @@ func (r deleteReducer) MinReadable() uint32 { return r.minReadable }
 // restore returns the merged record rather than the one that existed when the
 // delete was issued — "I deleted it, Bob edited the title, I restored it, Bob's
 // title is there" (DESIGN.md §7.3).
-func (r deleteReducer) Apply(tx *local.Tx, h local.OpHeader, payload []byte) error {
+func (r deleteReducer) Apply(tx *local.Tx, h local.OpHeader, payload []byte) (local.Touched, error) {
 	p, err := DecodeDeletePayload(payload)
 	if err != nil {
-		return local.Reject(local.ReasonMalformedPayload, err.Error())
+		return local.TouchedEverything(), local.Reject(local.ReasonMalformedPayload, err.Error())
 	}
 	ws, hlc, rep := h.WorkspaceID, int64(h.HLC), h.ReplicaID
 
 	if _, err := tx.Exec(materializeStmt, ws, p.ID); err != nil {
-		return fmt.Errorf("{{.Package}}: materialize %s: %w", p.ID, err)
+		return local.TouchedEverything(), fmt.Errorf("{{.Package}}: materialize %s: %w", p.ID, err)
 	}
 	if _, err := tx.Exec({{.OpTombstone.StmtConst}}, {{.OpTombstone.Bind}}); err != nil {
-		return fmt.Errorf("{{.Package}}: merge {{.OpTombstone.Name}}: %w", err)
+		return local.TouchedEverything(), fmt.Errorf("{{.Package}}: merge {{.OpTombstone.Name}}: %w", err)
 	}
 {{if .UpdatedStmt}}	if _, err := tx.Exec(updatedStmt, hlc, ws, p.ID); err != nil {
-		return fmt.Errorf("{{.Package}}: advance the update clock: %w", err)
+		return local.TouchedEverything(), fmt.Errorf("{{.Package}}: advance the update clock: %w", err)
 	}
-{{end}}	return nil
+{{end}}	// The one field a delete writes, spelled as the repository's own change feed
+	// spells it — the Go field name, not the column.
+	return local.TouchedRows(local.EntityRef{Model: table, ID: p.ID, Fields: []string{ {{quote .OpTombstone.Name}} }}), nil
 }
 {{end}}
 // merge is the create and update reducers' shared body. The two kinds merge
@@ -845,7 +861,33 @@ func merge(tx *local.Tx, h local.OpHeader, p Payload) error {
 	}
 {{end}}	return nil
 }
-{{if .OpSets}}
+{{if .Ops}}
+// touchedFields names the {{.Type}} fields this payload carried. It is what the
+// reducer reports having written, and therefore what a state-derived projection
+// refreshes for rather than recomputing itself whole (DESIGN.md §7.5).
+//
+// The names are Go field names, not column names, and they are the same names the
+// generated repository reports through tx.Notify on the local path. That is not a
+// coincidence to be maintained by hand: a local write and a remote write of one
+// operation must hand a projection the same changed set, or DESIGN.md rule 2's
+// single reducer has stopped being true of the read model. A set reports its own
+// field name for an add or a remove, because the entity a projection keys on is
+// the parent — the side table is where the element rows live, not what changed.
+//
+// The order is the payload's field-number order: a literal sequence of appends,
+// never an iteration over a map. A reducer whose output order came from map
+// iteration is non-deterministic in exactly the way DESIGN.md §19.1 forbids.
+func touchedFields(p Payload) []string {
+	fields := make([]string, 0, {{len .Ops}})
+{{range .Ops}}{{if .IsSet}}	if len(p.Add{{.Name}}) > 0 || len(p.Remove{{.Name}}) > 0 {
+		fields = append(fields, {{quote .Name}})
+	}
+{{else}}	if p.{{.Name}} != nil {
+		fields = append(fields, {{quote .Name}})
+	}
+{{end}}{{end}}	return fields
+}
+{{end}}{{if .OpSets}}
 // addTag builds the tag that identifies one add: the operation's content hash,
 // the payload field the add belongs to, and the add's index within that field.
 //

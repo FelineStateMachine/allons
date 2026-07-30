@@ -165,10 +165,16 @@ func (tx *Tx) apply(env oplog.Envelope) (ApplyResult, error) {
 		return Quarantined, nil
 	}
 
-	// 4. Reduce. One reducer, one transaction, local and remote alike.
-	if err := reducer.Apply(tx, headerFrom(env), env.Payload); err != nil {
+	// 4. Reduce. One reducer, one transaction, local and remote alike. The
+	//    reducer's report of what it wrote is what a state-derived projection
+	//    refreshes from, and this is the only place it can be collected: the
+	//    local path has a repository behind it that could have said, and the
+	//    remote path has nothing but this call (DESIGN.md §7.5).
+	touched, err := reducer.Apply(tx, headerFrom(env), env.Payload)
+	if err != nil {
 		return Rejected, err
 	}
+	tx.record(touched)
 	if err := tx.insertOp(env, true); err != nil {
 		return Rejected, err
 	}

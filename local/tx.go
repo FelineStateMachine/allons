@@ -34,6 +34,20 @@ type Tx struct {
 	// nothing has nothing to maintain, and refreshing one anyway would recompute
 	// the whole projection for a read (DESIGN.md §7.5).
 	applied int
+
+	// touched is what this transaction's reducers reported writing. It is the
+	// only source a state-derived projection's refresh reads: notices above are
+	// the UI's change feed, and they are populated by generated repositories on
+	// the local path only, which is precisely why they could not serve this
+	// purpose.
+	touched []EntityRef
+
+	// touchedAll records that some reducer reported it could not enumerate what
+	// it wrote. One such operation makes the whole transaction's refresh a full
+	// recompute, which is the safe direction: refreshing only the rows we happen
+	// to know about would leave the rest stale, and a projection that is
+	// silently behind is worse than one that was expensive to maintain.
+	touchedAll bool
 }
 
 type notice struct {
@@ -62,6 +76,20 @@ func (tx *Tx) HLC() HLC { return tx.hlc }
 // through the framework rarely need it.
 func (tx *Tx) Notify(topic string, entities ...EntityRef) {
 	tx.notices = append(tx.notices, notice{topic: topic, entities: entities})
+}
+
+// record folds one reducer's report of what it wrote into the transaction's.
+//
+// A single report of "I did not enumerate" makes the whole transaction's
+// refresh a full recompute and stays that way: once one operation's rows are
+// unknown, the set the projections would otherwise be handed is incomplete, and
+// an incomplete set is the one input that turns a refresh into silent staleness.
+func (tx *Tx) record(t Touched) {
+	if !t.known {
+		tx.touchedAll = true
+		return
+	}
+	tx.touched = append(tx.touched, t.rows...)
 }
 
 // ── the generated-code surface ──────────────────────────────────────────────

@@ -179,15 +179,23 @@ func (tx *Tx) applyProjections(h OpHeader, payload []byte) error {
 // for a command that edits one entity twice, which is the opposite of why a
 // projection exists.
 //
-// An empty entity set with operations behind it means the reducers reported
-// nothing about what they touched, which is what a remote apply looks like
-// today. Refresh's contract reads that as "recompute everything": correct,
-// slower than it needs to be, and honest about which of the two it is.
+// What it refreshes for is what the reducers reported writing, and nothing
+// else. Refresh's contract reads a nil set as "recompute everything", so the two
+// cases that must not be confused are kept apart here rather than at the seam: a
+// transaction whose reducers all reported, and between them wrote no row, needs
+// no refresh at all — passing their empty set through would ask for a full
+// recompute in exactly the situation that needs none. A transaction where some
+// reducer could not enumerate what it wrote passes nil and pays for it.
 func (tx *Tx) refreshProjections() error {
 	if tx.applied == 0 {
 		return nil
 	}
-	changed := tx.changedEntities()
+	var changed []EntityRef
+	if !tx.touchedAll {
+		if changed = tx.changedEntities(); len(changed) == 0 {
+			return nil
+		}
+	}
 	for _, p := range tx.ws.app.projections {
 		state, ok := p.(StateProjection)
 		if !ok {
@@ -200,23 +208,25 @@ func (tx *Tx) refreshProjections() error {
 	return nil
 }
 
-// changedEntities is the transaction's notices reduced to one entry per row, in
-// a fixed order. Sorted because two projections must not behave differently for
-// the order a map or a caller happened to produce, and deduplicated because a
-// command that edits one entity twice touched one entity.
+// changedEntities is what the transaction's reducers reported writing, reduced
+// to one entry per row, in a fixed order. Sorted because two projections must not
+// behave differently for the order a map or a caller happened to produce, and
+// deduplicated because a batch that edits one entity 256 times touched one
+// entity — which is most of what makes the incremental path worth having.
+//
+// The result is non-nil whenever any row was reported, because nil is the
+// caller's signal for "recompute everything" and this function never means that.
 func (tx *Tx) changedEntities() []EntityRef {
-	var out []EntityRef
-	seen := make(map[string]int)
-	for _, n := range tx.notices {
-		for _, e := range n.entities {
-			key := e.Model + "\x00" + e.ID.String()
-			if i, dup := seen[key]; dup {
-				out[i].Fields = append(out[i].Fields, e.Fields...)
-				continue
-			}
-			seen[key] = len(out)
-			out = append(out, EntityRef{Model: e.Model, ID: e.ID, Fields: append([]string(nil), e.Fields...)})
+	out := make([]EntityRef, 0, len(tx.touched))
+	seen := make(map[string]int, len(tx.touched))
+	for _, e := range tx.touched {
+		key := e.Model + "\x00" + e.ID.String()
+		if i, dup := seen[key]; dup {
+			out[i].Fields = append(out[i].Fields, e.Fields...)
+			continue
 		}
+		seen[key] = len(out)
+		out = append(out, EntityRef{Model: e.Model, ID: e.ID, Fields: append([]string(nil), e.Fields...)})
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Model != out[j].Model {

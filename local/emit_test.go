@@ -24,19 +24,39 @@ func (counterReducer) Kind() string          { return "test.inc" }
 func (counterReducer) SchemaVersion() uint32 { return 1 }
 func (counterReducer) MinReadable() uint32   { return 1 }
 
-func (counterReducer) Apply(tx *Tx, h OpHeader, payload []byte) error {
+func (counterReducer) Apply(tx *Tx, h OpHeader, payload []byte) (Touched, error) {
 	if len(payload) != 8 {
-		return Reject(ReasonMalformedPayload, "want 8 bytes")
+		return TouchedRows(), Reject(ReasonMalformedPayload, "want 8 bytes")
 	}
 	var n int64
 	for _, b := range payload {
 		n = n<<8 | int64(b)
 	}
-	_, err := tx.Exec(
+	if _, err := tx.Exec(
 		`INSERT INTO counters (workspace_id, replica_id, pos) VALUES (?, ?, ?)
 		 ON CONFLICT (workspace_id, replica_id) DO UPDATE SET pos = pos + excluded.pos`,
-		tx.WorkspaceID(), h.ReplicaID, n)
-	return err
+		tx.WorkspaceID(), h.ReplicaID, n); err != nil {
+		return TouchedRows(), err
+	}
+	// Exactly the one row written, named the way a generated reducer names one:
+	// the table, the row's identity, and the columns that moved. A generated
+	// reducer has an ID to hand; this table is keyed by replica instead, so
+	// counterEntity narrows the replica identifier into one.
+	return TouchedRows(counterEntity(h.ReplicaID)), nil
+}
+
+// counterEntity is the `counters` row a counter operation writes, as an
+// EntityRef.
+//
+// The table's key is the 32-byte replica identifier and an EntityRef.ID is 16
+// bytes, so the leading half stands in for it. That is lossless for the purpose
+// — a projection uses the reference to find rows, and no two replicas in any
+// test here share a prefix — and it keeps the report a statement about a
+// specific row rather than about the table.
+func counterEntity(rep ReplicaID) EntityRef {
+	var id ID
+	copy(id[:], rep[:])
+	return EntityRef{Model: "counters", ID: id, Fields: []string{"pos"}}
 }
 
 func encodeInc(n int64) []byte {

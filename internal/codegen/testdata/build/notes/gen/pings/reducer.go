@@ -21,6 +21,13 @@ import (
 // already landed, so every statement here is idempotent, commutative, and
 // associative, which is the definition of convergence for these types.
 //
+// Every Apply returns what it wrote. On the local path a repository also reports
+// the same rows through tx.Notify, but there is no repository call behind a peer's
+// operation — so without the report a state-derived projection would be handed an
+// empty set on every remote apply, and its contract reads that as *recompute
+// everything*. That is what made catch-up quadratic, and it is why the report is a
+// return value: forgetting it does not compile (see local.Touched).
+//
 // Determinism is a hard requirement (DESIGN.md §19.1): no wall clock, no
 // randomness, no map iteration reaching the output, no floating-point
 // comparison. Everything ordered here is ordered by the payload's own sequence
@@ -73,15 +80,19 @@ func (r createReducer) MinReadable() uint32 { return r.minReadable }
 // compares clocks. Two replicas cannot concurrently create one entity — that
 // would need them to have chosen the same identifier — so the only way this runs
 // twice for one id is redelivery, which the comparison absorbs.
-func (r createReducer) Apply(tx *local.Tx, h local.OpHeader, payload []byte) error {
+//
+// The row it reports is the entity itself, even for a create carrying no fields:
+// materializeStmt wrote a row, so a projection keyed on this model has something
+// new to account for.
+func (r createReducer) Apply(tx *local.Tx, h local.OpHeader, payload []byte) (local.Touched, error) {
 	p, err := DecodePayload(payload)
 	if err != nil {
-		return local.Reject(local.ReasonMalformedPayload, err.Error())
+		return local.TouchedEverything(), local.Reject(local.ReasonMalformedPayload, err.Error())
 	}
 	if err := merge(tx, h, p); err != nil {
-		return err
+		return local.TouchedEverything(), err
 	}
-	return nil
+	return local.TouchedRows(local.EntityRef{Model: table, ID: p.ID, Fields: nil}), nil
 }
 
 // updateReducer applies `pings.update`.
@@ -101,12 +112,15 @@ func (r updateReducer) MinReadable() uint32 { return r.minReadable }
 // It materializes the row first, exactly as the create does: delivery order is
 // not causal order, and an update whose create has not arrived yet must land on
 // something rather than be dropped (DESIGN.md §7.4).
-func (r updateReducer) Apply(tx *local.Tx, h local.OpHeader, payload []byte) error {
+func (r updateReducer) Apply(tx *local.Tx, h local.OpHeader, payload []byte) (local.Touched, error) {
 	p, err := DecodePayload(payload)
 	if err != nil {
-		return local.Reject(local.ReasonMalformedPayload, err.Error())
+		return local.TouchedEverything(), local.Reject(local.ReasonMalformedPayload, err.Error())
 	}
-	return merge(tx, h, p)
+	if err := merge(tx, h, p); err != nil {
+		return local.TouchedEverything(), err
+	}
+	return local.TouchedRows(local.EntityRef{Model: table, ID: p.ID, Fields: nil}), nil
 }
 
 // merge is the create and update reducers' shared body. The two kinds merge

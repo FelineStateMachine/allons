@@ -253,21 +253,29 @@ func (w *workspaceImpl) applyChunk(ctx context.Context, envs []oplog.Envelope) (
 // statement-level rollback covers the failing statement only; the savepoint
 // covers the operation.
 //
-// The in-memory bookkeeping unwinds with it. tx.notices and tx.applied are
-// what the projection refresh and the change events read, and a rolled-back
-// operation must not leave its entity in either, or the batch would refresh a
-// projection for a row it did not write and publish an event for a change that
-// did not happen.
+// The in-memory bookkeeping unwinds with it. tx.notices, tx.applied and the
+// reducers' report of what they wrote are what the projection refresh and the
+// change events read, and a rolled-back operation must not leave its entity in
+// any of them, or the batch would refresh a projection for a row it did not
+// write and publish an event for a change that did not happen.
+//
+// touchedAll does not unwind, deliberately. A reducer that could not enumerate
+// what it wrote may well have written rows before it failed, and the savepoint
+// takes those back — but "the set is incomplete" is a statement about this
+// transaction's knowledge, and quietly restoring it to complete would hand the
+// projections a partial set as if it were the whole one. The cost of keeping it
+// is a full recompute the batch might not have needed.
 func (tx *Tx) applyGuarded(env oplog.Envelope) (ApplyResult, error) {
 	if _, err := tx.sqlTx.ExecContext(tx.ctx, "SAVEPOINT "+opSavepoint); err != nil {
 		return Rejected, fmt.Errorf("local: open a savepoint for %s: %w", env.OpID.Short(), err)
 	}
 
-	notices, applied := len(tx.notices), tx.applied
+	notices, applied, touched := len(tx.notices), tx.applied, len(tx.touched)
 	out, err := tx.apply(env)
 	if err != nil {
 		tx.notices = tx.notices[:notices]
 		tx.applied = applied
+		tx.touched = tx.touched[:touched]
 		if _, rbErr := tx.sqlTx.ExecContext(tx.ctx, "ROLLBACK TO "+opSavepoint); rbErr != nil {
 			// A savepoint that will not roll back leaves the transaction in a
 			// state nobody can reason about, so it is fatal to the batch

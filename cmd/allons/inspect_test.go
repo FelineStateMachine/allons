@@ -38,10 +38,17 @@ import (
 // projection of it.
 type inspectCounter struct{}
 
-func (inspectCounter) Kind() string                                  { return "test.inc" }
-func (inspectCounter) SchemaVersion() uint32                         { return 1 }
-func (inspectCounter) MinReadable() uint32                           { return 1 }
-func (inspectCounter) Apply(*local.Tx, local.OpHeader, []byte) error { return nil }
+func (inspectCounter) Kind() string          { return "test.inc" }
+func (inspectCounter) SchemaVersion() uint32 { return 1 }
+func (inspectCounter) MinReadable() uint32   { return 1 }
+
+// Apply writes nothing, so it reports no rows — a different statement from not
+// knowing what it wrote, and the right one here (local.TouchedEverything would
+// ask every state projection for a full recompute for an operation that moved
+// no state at all).
+func (inspectCounter) Apply(*local.Tx, local.OpHeader, []byte) (local.Touched, error) {
+	return local.TouchedRows(), nil
+}
 
 // replicaFixture is a project with one running replica in it, reachable exactly
 // as the CLI reaches one in the field.

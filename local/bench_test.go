@@ -349,14 +349,21 @@ func bytes(n int64) string {
 // answer a question nobody is asking.
 func BenchmarkGateACatchUp(b *testing.B) {
 	// Both dimensions, because the first run of this benchmark showed they are
-	// not the same measurement. The fixture's state-derived projection
-	// recomputes from scratch whenever the transaction reports no changed
-	// entities, which is what a remote apply looks like today
-	// (projection_run.go says so in as many words) — so `projections=on` is
-	// dominated by a quadratic that has nothing to do with storage, and
-	// grading the single-writer connection on it would blame the wrong layer.
+	// not the same measurement. `projections=on` was then dominated by a
+	// quadratic that had nothing to do with storage — a remote apply reported no
+	// changed entities, so every state-derived projection recomputed from scratch
+	// once per transaction — and grading the single-writer connection on it would
+	// have blamed the wrong layer.
 	//
-	// `projections=off` is the gate's actual subject: verification, the
+	// Reducers now report the rows they wrote (local.Touched), so the refresh is
+	// handed a precise changed set — and the growth rate survived it. The
+	// projection recounts each affected tag over a table that grows one row per
+	// operation, and an average batch affects 13 of the workload's 17 tags, so
+	// `projections=on` is still quadratic for a reason that is no longer the
+	// changed set (docs/gate-a.md §7.2). Keeping both dimensions is what keeps
+	// that visible rather than folded into a single number.
+	//
+	// `projections=off` remains the gate's actual subject: verification, the
 	// reducer, the log, and the transaction boundary.
 	for _, withProjections := range []bool{false, true} {
 		for _, size := range gateBatchSizes {
@@ -467,17 +474,28 @@ func perOpMicros(d time.Duration, ops int) float64 {
 }
 
 // BenchmarkGateAProjections measures the read model's share at several backlog
-// sizes, because it is the one component that is not linear in the number of
-// operations.
+// sizes.
 //
-// A remote apply reports no changed entities — nothing in the pipeline tells a
-// reducer to call Notify for somebody else's operation — so the state-derived
-// projection's Refresh is called with an empty set, and its contract reads that
-// as "recompute everything" (projection_run.go, DESIGN.md §7.5). Once per
-// batch, over a table that is growing, is quadratic in the size of the backlog.
+// It exists because that share used to be the one component that was not linear
+// in the number of operations. A remote apply reported no changed entities —
+// nothing behind a peer's operation called tx.Notify, and reducers did not report
+// what they wrote — so the state-derived projection's Refresh was handed an empty
+// set, and its contract reads that as "recompute everything". Once per batch,
+// over a table that is growing, is quadratic in the size of the backlog: 469.5
+// µs/op at 40,000 operations, extrapolating to about ninety minutes against
+// DESIGN.md §18 phase 4's ten-minute budget (docs/gate-a.md §4.4, §7.1).
 //
-// The scale-out is the whole point: a single number would hide the growth, and
-// the growth is the finding.
+// Reducer.Apply now returns a local.Touched naming the rows it wrote, on the
+// remote path as much as the local one, so the refresh is incremental and the
+// curve should be flat in ops. The scale-out is still the whole point, and now
+// for the opposite reason: a single number would hide whether the growth is gone,
+// and whether it is gone is the finding.
+//
+// What the numbers below mean therefore depends on the *generated* reducer
+// reporting precisely — the fixture is the real notes model from
+// internal/codegen, not a reducer this file owns. A generated reducer that fell
+// back to local.TouchedEverything would compile, converge, and quietly restore
+// the quadratic, and this benchmark is the only thing that would notice.
 func BenchmarkGateAProjections(b *testing.B) {
 	for _, ops := range []int{10_000, 20_000, 40_000, 80_000} {
 		b.Run(fmt.Sprintf("ops=%d", ops), func(b *testing.B) {
@@ -766,13 +784,16 @@ func TestGateAHarnessRuns(t *testing.T) {
 // docs/gate-a.md §7 recommends Limits.MaxOpsPerBatch 256 → 64, measured as both
 // 16% faster and holding the write lock a quarter as long. 0.1-d split the wire
 // cap from the apply batch, which removed the reason §7 gave for not acting on
-// it — and then raised a competing concern: a state projection with no changed-set
-// recomputes once per transaction, so quartering the batch quadruples how often
-// it recomputes per operation.
+// it — and then raised a competing concern: a state projection with no
+// changed-set recomputed once per transaction, so quartering the batch
+// quadrupled how often it recomputed per operation.
 //
-// Both effects are real and they pull opposite ways, so the question is which one
-// dominates at a given backlog. That is a measurement, not an argument, and this
-// is it. Run:
+// The competing concern is what 0.1-f removed rather than balanced. A refresh
+// now costs the rows the batch actually wrote, so a smaller batch means more
+// refreshes over proportionally fewer rows each and the per-operation cost should
+// be roughly flat in the batch size. Whether that is what happens is a
+// measurement, not an argument, and this is still it — it is now the check that
+// the trade-off is gone rather than the weighing of it. Run:
 //
 //	go test ./local/ -run '^$' -bench 'GateAProjectionsByBatch' -benchtime=1x
 func BenchmarkGateAProjectionsByBatch(b *testing.B) {

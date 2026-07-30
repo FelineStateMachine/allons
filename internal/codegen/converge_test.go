@@ -63,6 +63,16 @@ func fixtureConfig(dir string) local.Config {
 // of the write path that matters.
 func newReplicas(t testing.TB, n int) []*local.Workspace {
 	t.Helper()
+	return newReplicasWith(t, n, func(_ int, dir string) local.Config { return fixtureConfig(dir) })
+}
+
+// newReplicasWith is newReplicas with the per-replica configuration in the
+// caller's hands, so a test can watch one replica through something the schema
+// carries — a projection, say — without every replica sharing it. The seed is
+// deliberately not the caller's: it exists only to mint the workspace identifier
+// and is closed before anything is authored.
+func newReplicasWith(t testing.TB, n int, config func(i int, dir string) local.Config) []*local.Workspace {
+	t.Helper()
 	ctx := context.Background()
 	root := t.TempDir()
 
@@ -87,7 +97,7 @@ func newReplicas(t testing.TB, n int) []*local.Workspace {
 		if err := os.Remove(filepath.Join(dir, "workspaces", id.String(), "keys", "replica.key")); err != nil {
 			t.Fatalf("clear replica %d's copied key: %v", i, err)
 		}
-		app, err := local.Open(ctx, fixtureConfig(dir))
+		app, err := local.Open(ctx, config(i, dir))
 		if err != nil {
 			t.Fatalf("open replica %d: %v", i, err)
 		}
