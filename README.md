@@ -19,9 +19,20 @@ work. This file says only what exists **today**.
 
 ## What works
 
-No networking of any kind yet: no replication, no pairing, no second device. The
-operation log, the CRDTs, the code generator, the read model, and the effect
-outbox are in; the transport is next (`ROADMAP.md` 0.1-b).
+Networking exists and is not finished. The transport over iroh works and Gate B's
+in-process loopback dial passes; **Gate B's LAN and NAT checks have not run**,
+because they need two machines, and `docs/gate-b.md` is deliberately blunt about
+which of the three checks is which. Pairing a second device is `ROADMAP.md` 0.1-e:
+a pairing offer turns a ticket into a peer, and two replicas converge over real
+iroh endpoints in one process — but nothing in `local` starts an engine yet, so an
+application cannot pair without building one itself (`docs/deferred.md`). An offer
+is a bearer token that **cannot be revoked at v0.1.0**, because membership is
+0.2.0; `docs/daily.md` §13 says exactly what that costs.
+
+The wire vocabulary is frozen as of v0.1.0 and the freeze is enforced rather than
+documented: application code cannot emit framework kinds, a model cannot claim a
+reserved namespace, and a feature string this build does not know cannot be
+advertised. The Go API and the DB schema are explicitly unstable.
 
 | Package | What it does |
 |---|---|
@@ -29,12 +40,17 @@ outbox are in; the transport is next (`ROADMAP.md` 0.1-b).
 | `local/store` | SQLite with the design's pragmas, a single-writer pool and a query-only read pool, framework DDL, additive-only migrations |
 | `local/oplog`, `local/wire` | canonical encoding, the frozen frame and envelope vocabulary |
 | `local/web` | `Render`/`Fragment`/`Redirect`, the error-to-status mapping, `Form[T]`/`Bind[T]`/`File` |
+| `local/sync` | HELLO negotiation with a nonced channel binding, WANT/OPS/ACK, anti-entropy, backpressure, the strike ledger |
+| `local/transport` | the network seam as an interface; `local/transport/iroh` implements it over iroh-ffi behind the `iroh` tag |
+| `local/pairing` | the pairing offer: a workspace, a ticket, an expiry, and an explicit account of what it does not protect |
+| `local/inspector` | the §14.5 panels, compiled out of release builds entirely |
+| `internal/packaging` | the per-platform module scheme, checksum verification, and `doctor`'s loopback dial |
 | `local/events` | the coalescing change bus |
 | `local/diag` | the five status states, kept distinct |
 | `internal/codegen` | schema parsing, DDL emission, the draft-migration workflow, typed repositories, reducers, codecs, the sqlc SELECT fence |
 | `localtest` | the simulated transport, the deterministic scheduler, the fault matrix, seeded reproduction |
 | `webtest` | the HTTP edge, tested through a real `App` with real routes |
-| `cmd/allons` | `new`, `generate`, `check`, `dev`, `schema seal`, `schema explain`, `protocol-check` |
+| `cmd/allons` | `new`, `generate`, `check`, `dev`, `doctor`, `inspect`, `explain`, `schema seal`, `schema explain`, `protocol-check` |
 | `wailsapp` | `Run` — the whole desktop lifecycle in one call |
 
 `allons help` lists every verb `DESIGN.md` §17 describes. The ones this build

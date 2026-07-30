@@ -479,15 +479,19 @@ honest refusal naming the milestone that brings them and exit 2. A silent
 typed it wrong*, and somebody who believes that goes looking in the wrong
 place.
 
-At the capability level, from `ROADMAP.md`:
+At the capability level, from `ROADMAP.md`. Four rows left this table while this
+tutorial was being written, which is worth saying rather than quietly editing: the
+transport, native packaging, protocol hardening and the inspector all landed, so
+what remains is smaller than it was.
+
+Networking exists but is not finished. The transport works and Gate B's in-process
+loopback dial passes; Gate B's LAN and NAT checks **have not run**, because they
+need two machines. `docs/gate-b.md` is the authority on exactly what is verified,
+and it is deliberately blunt about the difference.
 
 | Missing | Arrives |
 |---|---|
-| Any networking at all — transport, tickets, path reporting | 0.1-b |
-| Native packaging, checksums, `doctor`'s loopback dial | 0.1-c |
-| HELLO negotiation, WANT/OPS/ACK, anti-entropy, backpressure | 0.1-d |
 | Pairing by ticket, so a second device can join | 0.1-e |
-| The inspector — reduce, queues, peers, quarantine panels | 0.1-f |
 | Roles, revocation, invitations | 0.2.0 |
 | Attachment *bytes*. A `blob` field declares and stores its hash today; the CAS and the transfer are later. | 0.3.0 |
 | Compaction. **The log grows forever** in the meantime, and that is published rather than discovered. | 0.5.0 |
