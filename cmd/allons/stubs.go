@@ -41,13 +41,22 @@ func pendingCommands() []pending {
 		{
 			Name:    "build",
 			Summary: "generate-check, then a local binary",
-			// A local binary links the native iroh archives (ROADMAP 0.1-c).
-			Arrives: "native packaging at v0.1.0",
+			// Not 0.1-c, which is now done. ROADMAP's 0.1-c is "per-platform Go
+			// modules, checksums, `doctor` loopback dial" and names neither verb;
+			// what it delivered is the packaging *machinery* these two will use
+			// (`internal/packaging`, and `allons doctor` to verify it).
+			//
+			// Both verbs need the per-platform modules actually published to be
+			// worth anything — `build` links the native archive and `package`
+			// cross-compiles a matrix of them — and publishing is `release`, at
+			// v1.0.0. A stub that promised them at v0.1.0 was going to come due
+			// with nothing behind it.
+			Arrives: "published per-platform modules at v1.0.0",
 		},
 		{
 			Name:    "package",
 			Summary: "cross-compile the matrix into tarballs and SHA256SUMS",
-			Arrives: "native packaging at v0.1.0",
+			Arrives: "published per-platform modules at v1.0.0",
 		},
 		{
 			Name:    "release",
