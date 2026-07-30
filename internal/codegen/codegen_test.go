@@ -911,3 +911,66 @@ type Thing struct {
 		}
 	})
 }
+
+// A hand-edited sealed migration is caught, because nothing downstream can tell
+// that it happened.
+//
+// Sealed SQL is replayed to build the baseline the next draft diffs against, its
+// descriptor block is the baseline model set, and it feeds the schema hash peers
+// compare during HELLO (DESIGN.md §10.2). An edit therefore does not conflict
+// with anything — it silently produces a checkout whose generated code, database
+// shape and schema hash disagree with every other developer's. The digest was
+// recorded at seal time from the first release and never verified on read, which
+// meant the one file the compatibility story rests on was protected by
+// discipline alone.
+func TestAHandEditedSealedMigrationIsRefused(t *testing.T) {
+	t.Parallel()
+	root := project(t, noteV1)
+	mustGenerate(t, root)
+	if err := Seal(root, "init"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Regenerating an untouched project is the control: the check must not fire
+	// on the digest it just wrote.
+	mustGenerate(t, root)
+
+	sealed := filepath.Join(root, "migrations", "0001_init.sql")
+	body, err := os.ReadFile(sealed)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The edit is deliberately harmless-looking and syntactically valid SQL. A
+	// check that only caught corruption would miss exactly the case that matters,
+	// which is somebody making a small considered change by hand.
+	edited := append(body, []byte("\n-- widen this later\n")...)
+	if err := os.WriteFile(sealed, edited, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = Generate(Options{Root: root})
+	if err == nil {
+		t.Fatal("a hand-edited sealed migration was accepted")
+	}
+	msg := err.Error()
+	for _, want := range []string{
+		"0001_init.sql",      // which file
+		sha256Hex(body),      // what was recorded
+		sha256Hex(edited),    // what is there now
+		"version control",    // the fix
+		"+allons:deprecated", // and the legitimate way to change a schema
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("error should mention %q so the cause and the fix are both visible:\n%s", want, msg)
+		}
+	}
+
+	// Restoring the file restores the project, rather than requiring a reseal.
+	if err := os.WriteFile(sealed, body, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Generate(Options{Root: root}); err != nil {
+		t.Errorf("restoring the file should restore the project: %v", err)
+	}
+}

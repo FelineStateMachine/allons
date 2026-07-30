@@ -402,6 +402,32 @@ func buildPlan(root string, models []local.Model) (*plan, error) {
 			continue
 		}
 		p.Sealed = append(p.Sealed, f)
+
+		// A sealed migration's digest is verified on read, not merely recorded on
+		// write.
+		//
+		// Everything downstream treats sealed SQL as immutable: it is replayed to
+		// build the baseline image that the next draft diffs against, its
+		// descriptor block is the baseline model set, and it feeds the schema hash
+		// peers compare during HELLO (DESIGN.md §10.2). Editing one by hand
+		// therefore does not produce a conflict — it produces a checkout whose
+		// generated code, database shape, and schema hash quietly disagree with
+		// every other developer's, and with the one an already-released binary
+		// expects. Recording the digest at seal time and never checking it left the
+		// single file the whole compatibility story rests on protected by
+		// discipline alone.
+		if e, ok := lock.entry(f.Number); ok && e.SHA256 != "" {
+			if got := sha256Hex([]byte(f.SQL)); got != e.SHA256 {
+				return nil, at("migrations/"+f.filename(), 0,
+					fmt.Sprintf("this sealed migration no longer matches the digest lock.json recorded for it"+
+						"\n  recorded %s\n  actual   %s", e.SHA256, got),
+					"A sealed migration is immutable: it is replayed to build the baseline the next\n"+
+						"draft diffs against, and it feeds the schema hash peers compare. Restore the\n"+
+						"file from version control. To change the schema, add a field and let the\n"+
+						"generator write a new migration; to retire one, mark it `+allons:deprecated`.")
+			}
+		}
+
 		if err := replay(p.baseline, f.SQL, "migrations/"+f.filename()); err != nil {
 			return nil, err
 		}

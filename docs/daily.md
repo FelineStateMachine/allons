@@ -349,11 +349,14 @@ accessor and the option disappear from `gen/`, so nothing new can write it.
   is broken*: the generator cannot produce a legal migration from what is on
   disk. `protocol-check` exits 1 for the same condition, because there the
   question was "is this allowed" and the answer is no.
-- *Editing a sealed migration by hand.* Nothing stops you today. `lock.json`
-  records each sealed migration's SHA-256, but the digest is written at seal
-  time and **never verified on read**, so a hand-edited sealed file is accepted
-  silently. Treat sealed migrations as immutable by discipline until that check
-  exists.
+- *Editing a sealed migration by hand.* `lock.json` records each sealed
+  migration's SHA-256 and the generator verifies it on every read, so an edit
+  fails with the recorded digest, the actual one, and the file name. Restore the
+  file from version control. The check exists because an edit otherwise
+  conflicts with nothing: sealed SQL is replayed to build the baseline the next
+  draft diffs against, and it feeds the schema hash peers compare — so a hand
+  edit silently gives your checkout a database shape and a schema hash that
+  disagree with everybody else's.
 
 ---
 
