@@ -232,8 +232,18 @@ CREATE TABLE IF NOT EXISTS activity (
 	) STRICT;
 
 CREATE TABLE IF NOT EXISTS tag_facets (
-		workspace_id BLOB    NOT NULL,
-		tag          TEXT    NOT NULL,
-		notes        INTEGER NOT NULL,
-		PRIMARY KEY (workspace_id, tag)
-	) STRICT;
+			workspace_id BLOB    NOT NULL,
+			tag          TEXT    NOT NULL,
+			notes        INTEGER NOT NULL,
+			PRIMARY KEY (workspace_id, tag)
+		) STRICT;
+
+		CREATE TABLE IF NOT EXISTS tag_facets_members (
+			id           BLOB NOT NULL,
+			tag          TEXT NOT NULL,
+			workspace_id BLOB NOT NULL,
+			PRIMARY KEY (id, tag, workspace_id)
+		) STRICT, WITHOUT ROWID;
+
+		CREATE INDEX IF NOT EXISTS tag_facets_live_by_note
+			ON notes_tags(id, element, workspace_id) WHERE removed = 0;

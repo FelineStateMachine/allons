@@ -472,6 +472,79 @@ still visits a linearly growing row set however precise the changed set is. The
 remaining work is a projection design that is O(rows changed) rather than O(rows
 carrying an affected tag) — see `docs/deferred.md`.
 
+### 7.3 The projection was redesigned, and the quadratic in the refresh is gone
+
+> **The heading is wrong and §7.4 is the correction.** The quadratic is not gone.
+> Measured inside `Refresh` rather than by differencing two runs, a 4x backlog
+> costs 15.6x the refresh time — per-operation cost still rising linearly, total
+> work still quadratic. What this section actually establishes, and what stands,
+> is a large **constant-factor** win: 594 → 101 µs/op at 40,000 operations. Two
+> specific claims below do not survive: that the growth is "sub-linear, so the
+> per-operation cost no longer tracks table size", which holds only over the
+> 10,000→40,000 range it was measured on; and that flat row counts show "the
+> row-visit count is now independent of table size, which is the property the
+> milestone was for", which counts rows *returned* and cannot see the cost that
+> actually grows. The section is kept as written because the design it records is
+> the design that shipped, and because the inference it got wrong — reading flat
+> row counts as flat cost — is worth leaving visible.
+
+§7.2's remaining work was a refresh costing O(rows the transaction changed) rather
+than O(rows carrying an affected tag). `TagFacets` now keeps a projection-owned
+**membership** table — one row per (tag, note) that currently counts — and moves
+each count by the *membership* delta rather than recomputing an aggregate.
+
+Re-measured, same benchmark, `-count=2`, load average 3.8–4.9. The `before` column
+is §7.2's, i.e. after the `Reducer` contract change and before this:
+
+| backlog | batch | before | after | before ms/batch | after ms/batch |
+|---:|---:|---:|---:|---:|---:|
+| 10,000 | 256 | 56.8 µs/op | **46.0** | 14.5 | **11.8** |
+| 10,000 | 64 | 142.2 µs/op | **62.1** | 9.1 | **4.0** |
+| 20,000 | 256 | 99.0 µs/op | **40.5** | 25.3 | **10.4** |
+| 20,000 | 64 | 275.3 µs/op | **71.3** | 17.6 | **4.6** |
+| 40,000 | 256 | 171.4 µs/op | **72.0** | 43.9 | **18.4** |
+| 40,000 | 64 | **594.3 µs/op** | **101.1** | 38.0 | **6.5** |
+
+**Growth across a 4x backlog increase: 4.18x → 1.63x at batch=64, and 3.02x →
+1.57x at batch=256.** Sub-linear, so the per-operation cost no longer tracks table
+size — and *still rising*, which §7.4 is about. Saying "the quadratic is fixed"
+without that second clause would be the same mistake §7.2 records.
+
+The mechanism is measured rather than argued. Instrumented at both 40,000 and
+160,000 operations — a 4x table — every batch reports the same work:
+
+```
+avg_ids=18.0  avg_live=58.0  avg_recorded=10.0  avg_add=48.0  avg_del=0.0
+```
+
+Eighteen changed notes, 58 live memberships read, 48 membership rows written,
+unchanged at 4x the data. The row-visit count is now independent of table size,
+which is the property the milestone was for.
+
+**Why a delta is legitimate here** when the previous version's comment refused
+one. The objection was real and it was about a different delta: `notes = notes + 1`
+driven by an *operation* is not idempotent, because the same add relayed by two
+peers, or drained out of quarantine, would increment twice. A delta driven by a
+*membership change* is idempotent, because membership is recomputed from current
+state — refreshing twice finds no difference and applies nothing. There is a test
+that asserts exactly that, and it fails when the increment is made to fire per row
+seen rather than per change.
+
+`Version()` went 1 → 2, which is load-bearing rather than tidy: a database built
+by v1 holds counts and no memberships, so adjusting against an empty recorded set
+would double every tag on first touch. The version bump makes the first open drop
+and rebuild instead.
+
+**§7's recommendation is still not reinstated, but the trade has changed shape.**
+At 40,000 operations batch=256 remains cheaper on the projection axis — 72.0
+against 101.1 µs/op — and finishes the catch-up in 10.4 s against 12.2 s. What
+moved is the size of the penalty: choosing 64 used to cost **2.1x** the total wall
+clock (26.5 s against 12.4 s) and now costs **18%**. So `sync.MaxApplyBatch = 64`
+stops being a coin-flip and becomes the clear choice for the receiver — a ~2.8x
+shorter write-lock hold for 18% more total time — while `Limits.MaxOpsPerBatch`
+stays at 256, because a direct `ApplyBatch` caller has no keystroke waiting on it.
+That is §7.1's trade resolved by the numbers rather than balanced on judgement.
+
 The **indexed** column is a projection-owned experiment, not this build's default:
 three indexes led by the column each statement constrains
 (`notes_tags(element, workspace_id, id) WHERE removed = 0`,
@@ -497,3 +570,142 @@ machine with other work, and its no-projection baselines came out about equal at
 64 and 256 rather than reproducing §4.1's 16% advantage for 64. That difference is
 unexplained and is a reason to re-measure §4.1 on a quiet machine before
 reinstating anything, not a reason to trust either figure over the other.
+
+### 7.4 Measured at a million operations, and phase 4 is still not met
+
+§7.3 ends by saying the growth is sub-linear *and still rising*, and that a 4x
+sweep at 40,000 operations is not the right instrument for deciding whether
+phase 4's budget is met. This section is the direct measurement instead of the
+extrapolation.
+
+`-bench 'GateACatchUp/batch=(64|256)/projections=(on|off)' -benchtime=1x
+-count=1 -gate.ops=1000000`, one run per configuration, 51m33s of machine time.
+Machine as §2. Load average 2.6–4.2 throughout — a desktop session, not a quiet
+host, stated for the reason §4.1a states it.
+
+| batch | projections | wall time for 1M | ops/s | T1 (≥1,667) | T2 (≥2,560) |
+|---:|---|---:|---:|---|---|
+| 64 | off | 4m29.1s | 3,716 | pass | pass |
+| 256 | off | 4m14.3s | 3,932 | pass | pass |
+| 64 | **on** | **30m20.8s** | **549** | **fail, 3.0x over** | **fail** |
+| 256 | **on** | **11m33.1s** | **1,443** | **fail, by 15%** | **fail** |
+
+**The read model, not storage, is what fails the gate at a million operations** —
+which is what §5's verdict already said, now with a measured number instead of an
+extrapolated one. Storage reproduces §4.1a almost exactly and clears both
+thresholds at both batch sizes.
+
+**On what this does and does not say about the redesign.** The 1M run measures
+the current code only. The previous projection was never run at a million
+operations; §4.4's "about ninety minutes" is an extrapolation from 40,000. So the
+improvement *at this scale* is not a measured quantity and is not claimed here.
+What is measured is that the redesigned projection takes 30m20s at the shipping
+default and 11m33s at `batch=256`, against a ten-minute budget.
+
+#### The growth is still quadratic, measured inside `Refresh` itself
+
+§7.3's heading says the quadratic is gone. **It is not gone, and this is the
+measurement that says so** — taken inside `Refresh` rather than by differencing
+two runs, because a differential cannot tell projection cost from the cost of
+running against a bigger database.
+
+`Refresh` was instrumented with a nanosecond accumulator and counters for which
+path it took. `batch=64`, one run each:
+
+| backlog | catch-up total | inside `Refresh` | share | µs/op in `Refresh` |
+|---:|---:|---:|---:|---:|
+| 40,000 | 12.171 s | 2.340 s | 19.2% | 58.5 |
+| 160,000 | 81.101 s | 36.615 s | 45.1% | 228.8 |
+
+**A 4x backlog costs 15.6x the time inside `Refresh`.** Per operation that is
+3.9x over 4x the data — an exponent of 0.99, which is per-operation cost rising
+*linearly* with backlog and therefore total refresh work that is still
+**quadratic**. §7.3 measured 1.63x over 10,000→40,000 and read the curve as
+flattening; extended one step further it does not flatten. Small backlogs are
+where the fixed costs dominate, which is exactly the range §7.3 had.
+
+**What the redesign did achieve is a constant factor, and a large one** — 594 →
+101 µs/op at 40,000 operations, §7.3's own measurement and not in dispute. What
+it did not achieve is a change in growth. Both things are true and the section
+title claiming otherwise is corrected in place above.
+
+#### Three explanations tested and eliminated
+
+None of these is the cause, and each was measured rather than argued:
+
+- **The `Refresh` fallback to a full rebuild.** `Refresh` rebuilds the whole
+  table when it is handed an empty changed set, which would be O(table) for any
+  batch that set `touchedAll`. Instrumented over both runs: **one** rebuild each,
+  the initial one, against 625 and 2,500 incremental adjustments. Never taken
+  during a catch-up.
+- **The page cache.** §7.3 attributed the residual to random-key inserts against
+  a 2 MiB cache. Raising the write connection's `cache_size` to 64 MiB — verified
+  applied by probing `PRAGMA cache_size`, and verified to fail when removed —
+  changes the numbers by **less than 1%**: 2.291 s and 36.683 s against 2.340 s
+  and 36.615 s. At a million operations it is the same story (30m36s against
+  30m20s at `batch=64`), while the same pragma makes `projections=off` 6.8–7.2%
+  faster, so the pragma demonstrably works and this path is simply not
+  cache-bound.
+- **Rows visited.** §7.3's instrumentation showing 18 changed / 58 read / 48
+  written unchanged at 4x the table is reproduced here (`avg_ids` flat at 18.0)
+  and is *not* evidence of flat cost. It counts rows returned, which cannot see
+  work that scales with rows examined or pages touched. Reading it as "the
+  row-visit count is now independent of table size, which is the property the
+  milestone was for" is the one inference in §7.3 that the data does not support.
+
+So the cost is inside `Refresh`, it is not the rebuild path, it is not the cache,
+and the statements' row counts are flat. That narrows it without identifying it,
+and identifying it is carried forward rather than guessed at here.
+
+#### The per-batch cost is flat in batch size, which decides the batch question
+
+The mechanism is §7.1's, unchanged, and it is what the wall times above are made
+of:
+
+| batch | batches | storage per batch | projection per batch |
+|---:|---:|---:|---:|
+| 64 | 15,625 | 17.2 ms | **99.3 ms** |
+| 256 | 3,906 | 65.1 ms | **112.3 ms** |
+
+A refresh costs about the same whether the transaction carried 64 operations or
+256. Quartering the batch does not quarter it; it buys four times as many of
+them. That is why `batch=64` spends 25m52s on projections against `batch=256`'s
+7m19s.
+
+**§7.3's recommendation for `sync.MaxApplyBatch` is withdrawn, and this is the
+third time this section has had to correct itself on the same constant.** §7.3
+said choosing 64 costs "18% more total time" and called it "the clear choice for
+the receiver — a ~2.8x shorter write-lock hold for 18% more total time". At
+40,000 operations that was true. At a million it costs **163%** more, and the
+write-lock argument for it does not survive either: a refresh that costs 99 ms at
+64 and 112 ms at 256 is not a 2.8x shorter hold, it is a 1.13x shorter one, and
+both are over T2's 100 ms ceiling before storage is added at all.
+
+`Limits.MaxOpsPerBatch` stays at 256 for the reason §7.3 gives, which is
+unaffected. What `sync.MaxApplyBatch` should be is now an open question rather
+than a settled 64, and it should not be moved on this table alone — see §7.5,
+because every T2 figure in this document including the one just quoted is derived
+from throughput rather than measured.
+
+#### T2 has never been measured as stated
+
+§1 fixes T2 as a *latency* threshold: "a local commit that queues behind one
+still returns inside the window that reads as instant." Every T2 number in this
+document is instead elapsed time divided by batch count — §4.1a says so
+explicitly ("It was not re-measured directly, but it follows from these
+numbers"), and §7.1, §7.2 and §7.3 all follow it.
+
+That derivation measures how long an average transaction lasts. T2 is about how
+long a commit waits, and the two differ in at least three ways that all flatter
+the result: an average hides the tail T2 exists to bound; no benchmark in the
+tree has ever had a second writer, so the mutex handoff and the `BEGIN
+IMMEDIATE` behind it cost nothing in any run; and a commit arrives partway
+through a batch rather than before one.
+
+**Every T2 verdict in this document is therefore provisional, and every one of
+them was taken with projections off.** With projections on, the same arithmetic
+that produced §4.1a's "16.4 ms / 64 ms, T2 met at both sizes" produces 116 ms and
+177 ms — over the ceiling at both. `local/bench_t2_test.go` now measures the
+stated quantity directly. Its numbers are not in this document yet, because the
+machine was not idle when it was written, and putting a smoke test in a gate
+document is how §4.1's 16% got here.

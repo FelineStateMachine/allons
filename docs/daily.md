@@ -578,20 +578,50 @@ Implement `Name`, `Version`, `Migrate`, and `Refresh`. Put it in
 ```go
 func (TagFacets) Refresh(tx *sql.Tx, changed []local.EntityRef) error {
 	if len(changed) == 0 {
-		if _, err := tx.Exec(`DELETE FROM tag_facets`); err != nil {
-			return err
-		}
+		return rebuildFacets(tx)
 	}
+	ids := changedNotes(changed)
+	if len(ids) == 0 {
+		return nil
+	}
+	return adjustFacets(tx, ids)
+}
 ```
 
-A nil `changed` slice means **recompute everything** — that is the rebuild path.
+Three cases, and the third is the one that is easy to get wrong.
+
+A nil or empty `changed` slice means **recompute everything** — that is the
+rebuild path. A changed set that names rows this projection does not care about
+means **no work at all**; returning the empty set onward would ask for a full
+recompute in exactly the situation that needs none. Everything else is the
+incremental path.
+
 Sharing one statement between the incremental and full paths is deliberate: a
 projection whose incremental result and rebuilt result can disagree looks
-correct until somebody rebuilds, and then quietly is not.
+correct until somebody rebuilds, and then quietly is not. Here
+`qualifyingMembership` is that statement, and there is a test that the two paths
+agree after deletes, undeletes, tag removals and re-adds.
+
+**The expensive mistake this projection exists to demonstrate.** Counting notes
+per tag looks like an aggregate to recompute: `changed` tells you which tags were
+touched, so recount those. That is O(notes carrying an affected tag) per
+transaction, and with a tag like `inbox` carrying thousands of notes it is
+effectively O(table) — a catch-up applying a month's backlog then pays it once per
+batch. The framework will not warn you; the projection is *correct*, just
+quadratic, and the symptom is a cold join that never finishes.
+
+So it keeps a membership table instead — one row per (tag, note) that currently
+counts — and moves each count by the **membership** delta. That reads only the
+changed notes' own rows, whatever the table's size. A delta from an *operation*
+would not be idempotent and the reducers' merge comparison is what keeps state
+sane; a delta from membership is, because membership is recomputed from current
+state, so refreshing twice finds no difference and applies nothing.
 
 `Version()` is the rebuild lever. A bug in the arithmetic ships as a version
 bump rather than as a data migration, which is the point of rebuild being
-first-class.
+first-class — and a projection that grows a table, as this one did to hold
+memberships, has to bump it, because the old database has counts and no
+memberships to adjust against.
 
 ### `OpProjection` — a function of the log
 

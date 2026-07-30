@@ -94,3 +94,13 @@ CREATE TABLE IF NOT EXISTS tag_facets (
 
 		CREATE INDEX IF NOT EXISTS tag_facets_by_count
 			ON tag_facets(workspace_id, notes DESC);
+
+		CREATE TABLE IF NOT EXISTS tag_facets_members (
+			id           BLOB NOT NULL,
+			tag          TEXT NOT NULL,
+			workspace_id BLOB NOT NULL,
+			PRIMARY KEY (id, tag, workspace_id)
+		) STRICT, WITHOUT ROWID;
+
+		CREATE INDEX IF NOT EXISTS tag_facets_live_by_note
+			ON notes_tags(id, element, workspace_id) WHERE removed = 0;

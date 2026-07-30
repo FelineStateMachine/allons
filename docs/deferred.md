@@ -258,6 +258,83 @@ watching for full batches, or `Workspace.ApplyBatch` gaining an explicit
 change, and both are cheaper than a partner's first cold join, so whoever owns this
 should choose deliberately rather than discover it under time pressure.
 
+### The membership redesign landed, and this entry stays open
+
+**Still open. The exponent moved; the budget is still missed.** Both halves of
+the fix named above are now done — reducers report the rows they wrote (0.2-a),
+and `TagFacets` keeps a projection-owned membership table and adjusts counts by
+the membership delta rather than recounting affected tags. `docs/gate-a.md` §7.3
+has the design and the 40,000-operation numbers; §7.4 has the million-operation
+ones, which are the reason this entry does not close.
+
+At 40,000 operations and `batch=64` the projection cost fell from 594 to 101
+µs/op, and the row-visit count is genuinely flat: instrumented at 40,000 and at
+160,000 — a 4x table — every batch reports the same 18 changed notes, 58 live
+memberships read, 48 written. The algorithmic defect this entry was opened for is
+fixed. Recounting "most of a growing table" is gone.
+
+**What is not fixed is the cost of visiting a flat number of rows in a growing
+database.** Measured at a million operations rather than extrapolated:
+
+| batch | 1M with projections | 1M without | T1 (≤10 min) |
+|---:|---:|---:|---|
+| 64 (shipping default) | **30m20.8s** | 4m29.1s | fail, 3.0x over |
+| 256 | **11m33.1s** | 4m14.3s | fail, by 15% |
+
+**The growth is still quadratic, and this is now measured inside `Refresh`
+rather than inferred from a differential.** With a nanosecond accumulator around
+`Refresh` at `batch=64`: 2.340 s of a 12.171 s catch-up at 40,000 operations, and
+36.615 s of 81.101 s at 160,000. A 4x backlog costs **15.6x** the refresh time —
+58.5 → 228.8 µs/op, an exponent of 0.99, so per-operation cost still rises
+linearly and total work is still quadratic. §7.3's "sub-linear" reading came from
+a 10,000→40,000 sweep, which is the range where fixed costs dominate.
+
+What the redesign bought is a **constant factor of roughly 6x** (594 → 101 µs/op
+at 40,000), not a change of growth. Both statements are measurements.
+
+**Three candidate causes are eliminated, each by measurement:**
+
+- *Not the rebuild fallback.* `Refresh` recomputes the whole table when handed an
+  empty changed set. Counted over both runs: one rebuild each — the initial one —
+  against 625 and 2,500 incremental adjustments.
+- *Not the page cache.* Raising the write connection's `cache_size` from the
+  default 2 MiB to 64 MiB (verified applied by probing `PRAGMA cache_size`, and
+  verified to fail when the pragma is removed) moves the refresh time by under
+  1%, at 160,000 operations where the working set fits easily, and by −0.9% at a
+  million. The same pragma makes `projections=off` 6.8–7.2% faster, so it works;
+  this path is not cache-bound.
+- *Not visible in row counts.* 18 changed / 58 read / 48 written is flat at 4x the
+  table and reproduces. It counts rows *returned*, so it cannot see work that
+  scales with rows examined or pages touched, and it should not be read as
+  evidence of flat cost — which is exactly how it was read.
+
+**So the cause is inside `Refresh`, is not any of the three above, and is not yet
+identified.** That is where the next owner starts, and it is a better starting
+position than this entry has had before: the search is narrowed to the statements
+`adjustFacets` runs, all of which have flat row counts and none of which is
+supposed to be O(table).
+
+**Phase 4's "cold join of a 1M-op workspace" therefore still cannot be met on
+this path**, which is the sentence this entry has carried since Gate A and which
+the redesign was expected to retire. It is not retired. It is closer: 11m33s at
+`batch=256` against a ten-minute budget is a miss by 15%, where the same
+criterion was previously an extrapolated ninety minutes.
+
+**Newly assigned by this work, and both belong to whoever picks this up:**
+
+- **The batch-size guidance in this entry and in `docs/gate-a.md` §7.3 is wrong
+  at scale.** Both say the receiver's `sync.MaxApplyBatch = 64` costs little —
+  §7.3 quantifies it at 18% — because the per-batch projection cost is fixed and
+  a smaller batch merely buys more of them. That reasoning is right and its
+  conclusion is not: at a million operations the fixed cost is 99 ms per batch,
+  so 64 buys 15,625 of them and costs **163%**, not 18%. `sync.MaxApplyBatch` is
+  now an open question rather than a settled default.
+- **The interim mitigation above is worth more than it was.** "Skip state
+  projections during a catch-up and rebuild once at the end" now competes against
+  a measured 11–30 minutes rather than an estimate, and `projections=off`
+  finishes in 4m14s. The seam objection recorded above still stands and is still
+  the reason it is not free.
+
 ---
 
 ## A projection refresh cannot use any generated index
