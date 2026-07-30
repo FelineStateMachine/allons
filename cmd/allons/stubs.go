@@ -25,13 +25,6 @@ type pending struct {
 func pendingCommands() []pending {
 	return []pending{
 		{
-			Name:    "inspect",
-			Summary: "endpoint, peers, heads, pending, conflicts",
-			// The panels inspect replication state, and there is no
-			// replication until the transport lands (ROADMAP 0.1-f).
-			Arrives: "the inspector at v0.1.0",
-		},
-		{
 			Name:    "test",
 			Summary: "go test plus a generated convergence smoke test",
 			// The smoke test is a convergence check, which needs the
@@ -64,13 +57,6 @@ func pendingCommands() []pending {
 			// Distribution is explicitly out of scope for 0.1.0 and lands
 			// with the tap at first launch (ROADMAP v1.0.0).
 			Arrives: "the Homebrew tap at v1.0.0",
-		},
-		{
-			Name:    "explain",
-			Summary: "the correlation chain for a request id or an op id",
-			// The chain runs from repository call to acking peers, so it needs
-			// both the op log and the inspector (DESIGN.md §14.5).
-			Arrives: "the inspector correlation chain at v0.1.0",
 		},
 		{
 			Name:    "compact",

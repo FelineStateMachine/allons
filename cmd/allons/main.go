@@ -79,6 +79,8 @@ func commands() []*command {
 		{Name: "check", Summary: "generation freshness, go vet, go test", Run: cmdCheck},
 		{Name: "dev", Summary: "regenerate on save and run the app", Run: cmdDev},
 		{Name: "doctor", Summary: "toolchain, native libraries, loopback dial, database integrity", Run: cmdDoctor},
+		{Name: "inspect", Summary: "endpoint, peers, heads, pending, conflicts", Run: cmdInspect},
+		{Name: "explain", Summary: "the correlation chain for a request id or an op id", Run: cmdExplain},
 		{Name: "version", Summary: "print the version", Run: cmdVersion},
 	}
 	return append(cmds, stubs()...)

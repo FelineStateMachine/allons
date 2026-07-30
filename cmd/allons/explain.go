@@ -1,11 +1,245 @@
 package main
 
 import (
+	"context"
 	"fmt"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/FelineStateMachine/allons/local"
+	"github.com/FelineStateMachine/allons/local/inspector"
 )
+
+// ── allons explain <request-id|op-id> ───────────────────────────────────────
+
+// `allons explain` prints the §14.5 correlation chain from the terminal, so it
+// works over SSH and in CI rather than only in a browser. It is the more
+// valuable of the two inspector verbs: the chain is what turns a vague report
+// into a five-minute fix, because each of its six facts is individually findable
+// and finding all six by hand for one request is the afternoon it saves.
+//
+// Three properties carry it.
+//
+// **Either identifier.** A developer has whichever one the report gave them: a
+// request id from a browser's network tab or a response header, an op id from a
+// log line or from a peer. The inspector's route already matches both
+// (local/inspector/handler.go), so this command passes the identifier through
+// and does not decide which kind it is.
+//
+// **It works when the chain is partial**, which is the whole point — a partial
+// chain is exactly what you have when something broke. Every rung prints, and a
+// rung with nothing behind it says what is missing rather than being omitted: a
+// 200 with no operation is the failure this is most often reached for, and a
+// silently shorter chain would hide it. Chain.Notes carries what the inspector
+// could not claim, and those print too.
+//
+// **The rungs match the browser's.** The panel template renders the same chain
+// (local/inspector/panels.html), and two diagnostic surfaces that disagree about
+// one request are worse than one surface — so both read the same fields off the
+// same JSON, and the terminal adds no fact of its own.
+
+func cmdExplain(e *env, args []string) int {
+	c := newFlags(e, "explain")
+	c.targeting()
+	url := c.String("url", "", "address of a running replica's inspector, instead of the one it recorded")
+	if !c.parse(args) {
+		return exitUsage
+	}
+	u := c.ui(e)
+
+	id := c.Arg(0)
+	if id == "" {
+		return u.failWith(&usageError{
+			Cause: "allons explain needs a request id or an operation id",
+			Action: "Take a request id from a response's X-Allons-Request header or the browser's " +
+				"network tab, or an operation id from a log line's op_id.\n" +
+				"  `allons inspect ops` lists the recent operations with their ids.",
+		}, exitUsage)
+	}
+	if c.NArg() > 1 {
+		// One chain per invocation. Accepting several and printing them
+		// interleaved would make the output unparseable for the `--json` case and
+		// ambiguous for the human one.
+		return u.failWith(&usageError{
+			Cause:  fmt.Sprintf("allons explain takes one identifier, got %d", c.NArg()),
+			Action: "Run it once per identifier.",
+		}, exitUsage)
+	}
+
+	rep, err := resolveReplica(c, e, *url)
+	if err != nil {
+		return failReplica(u, err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), inspectTimeout)
+	defer cancel()
+
+	// The route answers 404 with the sentence explaining that chains are bounded
+	// and in memory; failReplica relays it rather than inventing a second one.
+	var answer struct {
+		ID     string            `json:"id"`
+		Chains []inspector.Chain `json:"chains"`
+	}
+	if err := rep.get(ctx, inspectorRoute+"/explain/"+id, &answer); err != nil {
+		return failReplica(u, err)
+	}
+
+	if u.asJSON {
+		fields := map[string]any{
+			"id": id, "url": rep.url(inspectorRoute), "chains": answer.Chains, "exit": exitOK,
+		}
+		if rep.name != "" {
+			fields["replica"] = rep.name
+		}
+		u.emit("explain", fields)
+		return exitOK
+	}
+	for i, chain := range answer.Chains {
+		if i > 0 {
+			fmt.Fprintln(u.out)
+		}
+		fmt.Fprint(u.out, renderChain(u, chain))
+	}
+	return exitOK
+}
+
+// renderChain lays out one chain as DESIGN.md §14.5 draws it: the request, then
+// one rung per stage, then whatever the chain could not claim.
+//
+// The rungs are fixed rather than derived from what is present. An absent stage
+// is the interesting case — a request that committed nothing, a commit that
+// notified nobody, a response with no echo verdict — and a chain that simply
+// omitted those lines would read as a shorter, healthier chain.
+func renderChain(u *ui, c inspector.Chain) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s %s → %d in %s%s%s\n",
+		or(c.Method, "?"), or(c.Path, "?"), c.Status, took(c.Duration), sep, or(c.Request, "no request id"))
+
+	rungs := []kv{
+		{"workspace", or(ids(u, c.Workspace), "none was active, so nothing here authored an operation")},
+		// Authorization is a rung §14.5 draws and this build does not have: there
+		// is one implicit editor role until roles and capability certificates
+		// arrive (DESIGN.md §9, ROADMAP 0.2.0). Printing the rung with that
+		// sentence is honest; omitting it would imply the check happened.
+		{"authorized", "single implicit editor role at v0.1.0 — roles and capability " +
+			"certificates arrive at v0.2.0"},
+	}
+
+	if len(c.Ops) == 0 {
+		rungs = append(rungs, kv{"committed", "no operation is attributed to this request"})
+	}
+	for _, op := range c.Ops {
+		state := "applied"
+		if !op.Applied {
+			state = "quarantined"
+		}
+		rungs = append(rungs, kv{"committed", fmt.Sprintf("op %s kind=%s seq=%d hlc=%s %s",
+			opID(u, op), op.Kind, op.Seq, hlcAt(op), state)})
+	}
+
+	if len(c.Notices) == 0 {
+		rungs = append(rungs, kv{"notified", "no change event carrying this request id was delivered"})
+	}
+	for _, n := range c.Notices {
+		entities := make([]string, 0, len(n.Entities))
+		for _, ent := range n.Entities {
+			entities = append(entities, ids(u, ent))
+		}
+		line := fmt.Sprintf("%s entities=[%s] fields=[%s]",
+			n.Topic, strings.Join(entities, " "), strings.Join(n.Fields, ","))
+		if n.NoOrigin {
+			// §11.3: without an origin the bus cannot suppress an echo, so the
+			// event drives a refresh the response already rendered. That is a
+			// visible flicker rather than a bug, and it is worth naming.
+			line += " · no origin, so the bridge cannot suppress it (§11.3)"
+		}
+		rungs = append(rungs, kv{"notified", line})
+	}
+
+	if len(c.Effects) == 0 {
+		rungs = append(rungs, kv{"effects", "none queued"})
+	}
+	for _, ef := range c.Effects {
+		line := fmt.Sprintf("%s %s attempts=%d", ef.Effect, ef.State, ef.Attempts)
+		if ef.Scope != "" {
+			line += " (" + ef.Scope + ")"
+		}
+		if ef.LastError != "" {
+			line += " · " + ef.LastError
+		}
+		rungs = append(rungs, kv{"effects", line})
+	}
+
+	rungs = append(rungs, kv{"echo", echoVerdict(c.Echo)})
+	for _, note := range c.Notes {
+		rungs = append(rungs, kv{"note", note})
+	}
+	b.WriteString(renderRungs(rungs))
+	return b.String()
+}
+
+// echoVerdict explains the response's verdict on its own change event. A missing
+// refresh in the UI is almost always a suppress that should have been a dispatch
+// (DESIGN.md §11.3), so the word alone is not the answer.
+func echoVerdict(echo string) string {
+	switch echo {
+	case "suppress":
+		return "suppress — this response rendered committed state, so the bridge held its own event (§11.3)"
+	case "dispatch":
+		return "dispatch — the event drives the refresh"
+	case "":
+		return "no verdict on the response, so the bridge decided for itself"
+	default:
+		return echo
+	}
+}
+
+// took renders a duration, in microseconds below a millisecond. "0ms" reads as
+// "not measured", which is the one thing a timing on a diagnostic must not do.
+//
+// The duration is the whole request, handler and commit included — not the
+// commit duration §14.5 asks for. It is labelled `in` rather than `committed in`
+// for that reason; see docs/deferred.md.
+func took(d time.Duration) string {
+	switch {
+	case d <= 0:
+		return "an unmeasured time"
+	case d < time.Millisecond:
+		return strconv.FormatInt(d.Microseconds(), 10) + "µs"
+	case d < time.Second:
+		return strconv.FormatFloat(float64(d)/float64(time.Millisecond), 'f', 1, 64) + "ms"
+	default:
+		return d.Round(time.Millisecond).String()
+	}
+}
+
+// renderRungs lays the chain out as the tree DESIGN.md §14.5 draws, with the
+// last rung closing it. The label column is the same width renderKV uses, so a
+// chain and a `schema explain` block stack without re-aligning.
+func renderRungs(rungs []kv) string {
+	width := kvWidth
+	for _, r := range rungs {
+		if len(r.Key) > width {
+			width = len(r.Key)
+		}
+	}
+	indent := 2 + 2 + width + 2
+	var b strings.Builder
+	for i, r := range rungs {
+		branch := "├"
+		if i == len(rungs)-1 {
+			branch = "└"
+		}
+		lines := wrap(r.Value, max(kvWrap-indent, 32))
+		fmt.Fprintf(&b, "  %s %-*s  %s\n", branch, width, r.Key, lines[0])
+		for _, cont := range lines[1:] {
+			fmt.Fprintf(&b, "%s%s\n", strings.Repeat(" ", indent), cont)
+		}
+	}
+	return b.String()
+}
+
+// ── allons schema explain <field> ───────────────────────────────────────────
 
 // `allons schema explain <field>` answers the one question that is expensive
 // to get wrong: which CRDT kind fits, and what the alternatives cost

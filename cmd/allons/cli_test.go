@@ -266,6 +266,14 @@ func TestJSONCarriesStableKeys(t *testing.T) {
 			[]string{"event", "kinds", "features", "reserved", "verbs", "frozen_at"}},
 		{"doctor", []string{"doctor", "--json"},
 			[]string{"event", "ok", "exit", "platform", "checks"}},
+		// The two inspector verbs address a running replica (DESIGN.md §14.5),
+		// and this project has none — which is their common case, so it is the
+		// one whose keys have to be stable. The success shapes are asserted in
+		// inspect_dev_test.go, against a replica that is actually running.
+		{"inspect with no replica", []string{"inspect", "--json"},
+			[]string{"event", "cause", "action", "exit"}},
+		{"explain with no replica", []string{"explain", "req_9f4c", "--json"},
+			[]string{"event", "cause", "action", "exit"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

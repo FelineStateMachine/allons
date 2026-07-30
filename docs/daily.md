@@ -783,6 +783,60 @@ var FrameworkTopics = []string{
 }
 ```
 
+### The inspector, from the terminal
+
+Two verbs read the developer inspector (`DESIGN.md` §14.5) without a browser, so
+the same answers are available over SSH and in CI:
+
+- `allons inspect` — the five states above, plus heads, peers, pending effects
+  and conflicts for each open workspace. `allons inspect ops` lists the log and
+  `allons inspect quarantine` lists what is stored but unapplied.
+- `allons explain` takes a request id or an operation id and prints that
+  request's whole chain: the workspace, the authorization decision, the
+  operation it committed, the change event that was delivered, the effects it
+  queued, and the response's echo verdict.
+
+```console
+$ allons explain req_caa6086f98dd9f9f
+POST /inc → 200 in 1.7ms · req_caa6086f98dd9f9f
+  ├ workspace   59b65d47…
+  ├ authorized  single implicit editor role at v0.1.0 — roles and capability
+                certificates arrive at v0.2.0
+  ├ committed   op 17198fe4 kind=test.inc seq=1 hlc=18:34:34.797+0 applied
+  ├ notified    local:test-changed entities=[019fb071…] fields=[pos]
+  ├ effects     none queued
+  └ echo        suppress — this response rendered committed state, so the
+                bridge held its own event (§11.3)
+```
+
+Every rung prints even when there is nothing behind it, because a partial chain
+is exactly what you have when something broke: a 200 with no operation under it
+is the failure this is most often reached for, and a silently shorter chain
+would hide it.
+
+`allons inspect --open` opens the same panels in a browser.
+
+Both verbs address a **running** replica, because the inspector is mounted on
+the application's own HTTP handler and only in a dev build — a release binary
+answers that route with one sentence naming the fix, and both verbs relay it.
+Nothing answers while the process is stopped, and that is what they say:
+
+<!-- verify run 1 match -- inspect -->
+```console
+$ allons inspect
+error: replica alice is not running — no inspector address is recorded at .allons/dev/alice/inspector.url
+  Start it with `allons dev` and run this again, or name a running replica's address with
+  `--url`. The inspector is served by the application itself at /_allons/dev, so nothing
+  answers while the process is stopped.
+```
+
+At this milestone **no build binds a localhost port** — `allons dev` reserves
+one and the asset server is in-process — so a dev replica records no address and
+that message is what you get. Until the framework binds it, serve `App.Handler()`
+on a port yourself and pass `--url`. The targeting flags select which replica
+otherwise, spelled as they are everywhere else: `--replica`, `--workspace`,
+`--data-dir`, `--session`, `--app`.
+
 ---
 
 ## 13. Exit codes and `--json`
