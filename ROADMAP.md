@@ -140,6 +140,28 @@ One release per capability, so upgrading is never a cliff. Each fills in a mecha
 
 **0.2.0 and 0.5.0 are the two XLs left.** Both resist splitting because their value is the invariant, not the code: partial authorization is not authorization, and partial compaction can lose data. Budget attention accordingly, and write the fault-matrix entries before the implementation in both.
 
+### ▸ 0.2.0 — five readings of DESIGN, decided by the owner before implementation
+
+DESIGN is locked and implemented, never revised. But five things it says are
+either ambiguous or absent, and each one produces a materially different system.
+They were put to the owner and decided before any 0.2.0 code was written, because
+three of them fix wire bytes that §10.2's freeze makes unrevisable — "never reuse
+a kind string with changed payload semantics", and 0.2.0 is the release that puts
+the `auth.*` payloads in the field for the first time.
+
+| # | The ambiguity | Decided |
+|---|---|---|
+| 1 | §7.4 step 5 says an unauthorized op is `Reject(Unauthorized)`; §9.4 and §16.1a say quarantine. | **Quarantine**, `applied = 0`, drained when the grant arrives. Rejection is self-healing for an op that merely arrived early — `contiguous_seq` stalls at the gap and the op is re-requested (`local/emit.go:243`). It is *not* recoverable for a genuinely unauthorized op: the gap is permanent, anti-entropy re-requests forever, and since `contiguous_seq` feeds `peer_acks` the compaction floor never advances. The cost accepted is that an unauthenticated op is stored and forwarded. |
+| 2 | A 0.1.0 replica quarantines-and-forwards `auth.*` ops it cannot interpret, and `local/quarantine.go`'s drain calls reducers directly, bypassing `tx.apply` — so registering the reducers at 0.2.0 opens an unauthenticated path that can confer a role. | **Authorize the drain too**, through the same check as the live path. No second, weaker entry point into the reducers, and no data-loss rule DESIGN does not authorize. This is what forced decision 3. |
+| 3 | Nothing says how a workspace acquires its first owner, for a new workspace or an upgraded one. | **A self-signed `auth.grant` as op 1**, conferring Owner on the creating replica; valid iff the signature verifies *and* `seq == 1` *and* author == subject. The root of a trust chain is self-signed by construction. The `0002` migration synthesizes the same grant for the local replica of an upgraded 0.1.0 workspace. One code path, and no "there are no members yet" special case anywhere in the authorization check. |
+| 4 | §9.5 requires `Invite.max_uses` in prose — "peers refuse enrollments beyond it once they have observed that many" — but the payload it spells out has seven fields and none is `max_uses`. | **An eighth payload field.** The prose requires *peers* to enforce the cap, which is impossible unless the cap is on the wire; local-only bookkeeping on the issuer cannot converge. An addition to a format DESIGN spells out, taken deliberately and fixed permanently here. |
+| 5 | §9.5 says revoking an invite is "a `Revoke` on `invite_pub`", but `Revoke`'s only subject field is `subject_replica`. | **One subject field, keyed by public key.** A replica id and an `invite_pub` are both 32-byte ed25519 keys and revocation means the same for both: nothing signed by this key counts from `effective_hlc` onward. `revocations` and `RevokedAt` become key-keyed. No new field, one lookup path, and §9.5 reads correctly as written. |
+
+Decisions 1, 4 and 5 are unrevisable once 0.2.0 ships. Decisions 2 and 3 are
+mechanism rather than format and could in principle be changed later, but 3 is
+written into the log of every workspace created from 0.2.0 onward, so in practice
+it is unrevisable too.
+
 ### ▸ Gate C — compaction correctness
 
 0.5.0 is the only milestone that can destroy user data. It does not ship until the fault matrix covers: offline-across-epoch rejoin, below-floor rejection with export, tombstone retention through the floor, and a returning peer that cannot resurrect deleted data. If any of those is red, 1.0.0 waits.
