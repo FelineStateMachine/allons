@@ -10,11 +10,14 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/FelineStateMachine/allons/local"
+	"github.com/FelineStateMachine/allons/local/auth"
 	"github.com/FelineStateMachine/allons/local/inspector"
 	"github.com/FelineStateMachine/allons/local/oplog"
 )
@@ -112,6 +115,7 @@ func (failingEffect) Run(context.Context, local.EffectRecord) error {
 
 type harness struct {
 	t   *testing.T
+	dir string
 	app *local.App
 	ws  *local.Workspace
 	rec *inspector.Recorder
@@ -165,7 +169,7 @@ func newHarness(t *testing.T, opts ...func(*local.Config)) *harness {
 		t.Fatal(err)
 	}
 
-	h := &harness{t: t, app: app, ws: ws}
+	h := &harness{t: t, dir: cfg.DataDir, app: app, ws: ws}
 	h.rec = inspector.NewRecorder(inspector.RecorderOptions{Head: h.head})
 	h.src = &testSource{h: h}
 	h.h = inspector.Handler(h.src, inspector.Options{})
@@ -333,6 +337,84 @@ func newPeer(t *testing.T) peer {
 	return peer{priv: priv, id: id}
 }
 
+// admit has this workspace's own device — the one that founded it, and so the
+// only one holding a capability — grant the peer editor.
+//
+// Since v0.2.0 an operation from a key that holds no capability is stored
+// unapplied rather than reduced (DESIGN.md §7.4 step 5), so without this every
+// peer below would exercise the quarantine path and none of these panels would
+// be showing what they claim to show.
+//
+// The envelope is signed here rather than emitted, because there is no public
+// API for conferring a role yet: Tx.Emit refuses framework vocabulary by design,
+// and §9.5's invitations are the rest of v0.2.0. The sequence number is taken
+// from the device's own counter and the counter is advanced, so the device does
+// not later hand the same number to an operation of its own — which the log's
+// (workspace, replica, seq) uniqueness would silently drop.
+func (h *harness) admit(p peer) {
+	h.t.Helper()
+	ctx := context.Background()
+
+	id := h.ws.ID()
+	replicaKey := readSeedKey(h.t, filepath.Join(h.dir, "workspaces", id.String(), "keys", "replica.key"))
+	userKey := readSeedKey(h.t, filepath.Join(h.dir, "keys", "user.key"))
+
+	var founder oplog.ReplicaID
+	copy(founder[:], replicaKey.Public().(ed25519.PublicKey))
+	var user auth.UserID
+	copy(user[:], userKey.Public().(ed25519.PublicKey))
+
+	var seq int64
+	if err := h.ws.Read().QueryRowContext(ctx,
+		`SELECT COALESCE((SELECT next_seq FROM replica_seq WHERE workspace_id = ?), 1)`,
+		id).Scan(&seq); err != nil {
+		h.t.Fatalf("read the device's sequence counter: %v", err)
+	}
+
+	cert := auth.Cert{Workspace: oplog.WorkspaceID(id), Subject: founder, SubjectUser: user, Role: auth.RoleOwner}
+	// Signed by the user key: a self-signed certificate is the root of a chain,
+	// and auth.Authorize reads one on a grant that is not operation 1 as a second
+	// founding and forbids it.
+	if err := cert.Sign(userKey); err != nil {
+		h.t.Fatalf("sign the founder's capability: %v", err)
+	}
+	env := oplog.Envelope{
+		WorkspaceID: oplog.WorkspaceID(id),
+		ReplicaID:   founder,
+		Seq:         uint64(seq),
+		HLC:         oplog.PackHLC(1_700_000_000_000, 0),
+		SchemaVer:   1,
+		Kind:        auth.KindGrant,
+		Payload: auth.Grant{
+			Subject: p.id, SubjectUser: user, Role: auth.RoleEditor, IssuerCert: cert.Marshal(),
+		}.Marshal(),
+	}
+	if err := env.Sign(replicaKey); err != nil {
+		h.t.Fatalf("sign the grant: %v", err)
+	}
+	if got, err := h.ws.Apply(ctx, env); err != nil || got != local.Applied {
+		h.t.Fatalf("apply the grant = %v, %v; want it applied", got, err)
+	}
+	if err := h.ws.Commit(ctx, func(tx *local.Tx) error {
+		_, err := tx.Exec(
+			`INSERT INTO replica_seq (workspace_id, next_seq, last_hlc) VALUES (?, ?, 0)
+			 ON CONFLICT (workspace_id) DO UPDATE SET next_seq = excluded.next_seq`,
+			id, seq+1)
+		return err
+	}); err != nil {
+		h.t.Fatalf("advance the device's sequence counter: %v", err)
+	}
+}
+
+func readSeedKey(t *testing.T, path string) ed25519.PrivateKey {
+	t.Helper()
+	seed, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return ed25519.NewKeyFromSeed(seed)
+}
+
 // send signs and applies one operation the way the sync engine will: a real
 // signature, verified on the way in, from a replica that is not ours.
 func (p peer) send(t *testing.T, ws *local.Workspace, seq uint64, kind string, schemaVer uint32, payload []byte) (local.ApplyResult, oplog.Envelope) {
@@ -375,23 +457,31 @@ func TestLastCommandReportsWhatReachedTheLog(t *testing.T) {
 	if w.LastCommand.Err != "" {
 		t.Fatalf("last-command panel failed: %s", w.LastCommand.Err)
 	}
-	if w.LastCommand.Total != 3 || w.LastCommand.Ours != 3 {
-		t.Errorf("log totals = %d total / %d ours, want 3/3", w.LastCommand.Total, w.LastCommand.Ours)
+	// Four: this workspace's founding grant is operation 1 and the three commits
+	// follow it (ROADMAP decision 3). The panel reports the log, framework
+	// operations included, which is what an inspector is for.
+	if w.LastCommand.Total != 4 || w.LastCommand.Ours != 4 {
+		t.Errorf("log totals = %d total / %d ours, want 4/4", w.LastCommand.Total, w.LastCommand.Ours)
 	}
-	if !w.LastCommand.NextSeqKnown || w.LastCommand.NextSeq != 4 {
-		t.Errorf("next seq = %d (known=%v), want 4 — three operations were authored here",
+	if !w.LastCommand.NextSeqKnown || w.LastCommand.NextSeq != 5 {
+		t.Errorf("next seq = %d (known=%v), want 5 — a founding grant and three operations were authored here",
 			w.LastCommand.NextSeq, w.LastCommand.NextSeqKnown)
 	}
-	if len(w.LastCommand.Ops) != 3 {
-		t.Fatalf("listed %d operations, want 3", len(w.LastCommand.Ops))
+	if len(w.LastCommand.Ops) != 4 {
+		t.Fatalf("listed %d operations, want 4", len(w.LastCommand.Ops))
 	}
-	// Newest first, and every one attributed to this replica.
+	// Newest first, and every one attributed to this replica. The oldest is the
+	// founding grant.
 	for i, op := range w.LastCommand.Ops {
 		if !op.Ours {
 			t.Errorf("op %d is not marked as ours despite being authored here", i)
 		}
-		if op.Kind != "test.inc" || !op.Applied {
-			t.Errorf("op %d = kind %q applied=%v, want test.inc/true", i, op.Kind, op.Applied)
+		want := "test.inc"
+		if i == len(w.LastCommand.Ops)-1 {
+			want = local.KindAuthGrant
+		}
+		if op.Kind != want || !op.Applied {
+			t.Errorf("op %d = kind %q applied=%v, want %s/true", i, op.Kind, op.Applied, want)
 		}
 	}
 	if w.LastCommand.Ops[0].Seq <= w.LastCommand.Ops[2].Seq {
@@ -422,9 +512,10 @@ func TestLogTotalsAreNotDerivedFromTheVisibleTail(t *testing.T) {
 	if len(w.LastCommand.Ops) != 3 {
 		t.Fatalf("listed %d operations under Recent=3", len(w.LastCommand.Ops))
 	}
-	if w.LastCommand.Total != commits {
+	// The founding grant is in the log too (ROADMAP decision 3).
+	if w.LastCommand.Total != commits+1 {
 		t.Errorf("total = %d, want %d — the total was taken from the capped list",
-			w.LastCommand.Total, commits)
+			w.LastCommand.Total, commits+1)
 	}
 }
 
@@ -532,6 +623,12 @@ func TestQuarantineDistinguishesADrainFromAnUpgrade(t *testing.T) {
 	}
 	ws, _ := old.Active()
 	p := newPeer(t)
+	// The old build has no reducer for test.inc and it does have the framework's
+	// membership reducers, so the peer can be admitted here — and has to be, or
+	// the drain after the upgrade would leave these operations unapplied for want
+	// of authorization rather than for want of a reducer, which is a different
+	// panel entirely.
+	(&harness{t: t, dir: dir, ws: ws}).admit(p)
 	for seq := uint64(1); seq <= 2; seq++ {
 		if got, _ := p.send(t, ws, seq, "test.inc", 1, []byte{1}); got != local.Quarantined {
 			t.Fatalf("apply = %v, want Quarantined on a build without the reducer", got)
@@ -600,6 +697,7 @@ func TestNoPayloadReachesThePanelsOrTheJSON(t *testing.T) {
 func TestPeersCountsAGapRatherThanTheWholeFrontier(t *testing.T) {
 	h := newHarness(t)
 	p := newPeer(t)
+	h.admit(p)
 
 	// 1, 2, then 4 — seq 3 never arrives.
 	for _, seq := range []uint64{1, 2, 4} {
@@ -776,8 +874,10 @@ func TestProjectionNotBuiltIsReportedWithItsLag(t *testing.T) {
 	if phantom.Note == "" {
 		t.Error("a projection that was never built must say so")
 	}
-	if phantom.Behind != 4 {
-		t.Errorf("behind = %d, want 4 — every applied operation is after an absent cursor", phantom.Behind)
+	// Five: the four commits and this workspace's founding grant, which is an
+	// applied operation like any other (ROADMAP decision 3).
+	if phantom.Behind != 5 {
+		t.Errorf("behind = %d, want 5 — every applied operation is after an absent cursor", phantom.Behind)
 	}
 }
 
@@ -802,14 +902,23 @@ func TestQueuesShowsTheOutboxWithAttemptsAndItsOperation(t *testing.T) {
 	if w.Queues.Err != "" || w.Queues.Outbox.Err != "" {
 		t.Fatalf("queues panel failed: %s / %s", w.Queues.Err, w.Queues.Outbox.Err)
 	}
-	if w.Queues.Outbox.Pending != 1 {
-		t.Fatalf("outbox pending = %d, want 1 — the commit queued an OnLocalCommit effect",
-			w.Queues.Outbox.Pending)
+	// Two: this commit, and the workspace's founding grant, which is a local
+	// commit like any other and so queues an OnLocalCommit effect of its own.
+	// The row that matters is the one for the operation under test, which is why
+	// it is selected by operation rather than by position.
+	if w.Queues.Outbox.Pending != 2 {
+		t.Fatalf("outbox pending = %d, want 2 — the commit and the founding grant each "+
+			"queued an OnLocalCommit effect", w.Queues.Outbox.Pending)
 	}
-	if len(w.Queues.Outbox.Rows) != 1 {
-		t.Fatalf("listed %d outbox rows, want 1", len(w.Queues.Outbox.Rows))
+	var row inspector.OutboxRow
+	for _, r := range w.Queues.Outbox.Rows {
+		if r.Op == op.String() {
+			row = r
+		}
 	}
-	row := w.Queues.Outbox.Rows[0]
+	if row.Effect == "" {
+		t.Fatalf("no outbox row for the committed operation among %d", len(w.Queues.Outbox.Rows))
+	}
 	if row.Effect != "notify_mentions" || row.State != "pending" {
 		t.Errorf("row = %s/%s, want notify_mentions/pending", row.Effect, row.State)
 	}
@@ -869,7 +978,10 @@ func TestQueuesSurfacesADeadLetter(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		w := h.workspace()
-		if w.Queues.Outbox.Dead == 1 {
+		// Two dead letters, not one: the founding grant is a local commit and
+		// queues this effect too. Either row proves the point, so the assertions
+		// below are about the row rather than about which operation it came from.
+		if w.Queues.Outbox.Dead == 2 {
 			row := w.Queues.Outbox.Rows[0]
 			if row.State != "dead" {
 				t.Fatalf("row state = %q with a dead letter counted", row.State)
@@ -1115,7 +1227,8 @@ func TestPanelRoutesAndJSON(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &snap); err != nil {
 		t.Fatalf("the JSON form does not parse: %v", err)
 	}
-	if len(snap.Workspaces) != 1 || snap.Workspaces[0].LastCommand.Total != 1 {
+	// Two: the operation this test committed, and the founding grant.
+	if len(snap.Workspaces) != 1 || snap.Workspaces[0].LastCommand.Total != 2 {
 		t.Errorf("JSON snapshot lost the log: %+v", snap.Workspaces)
 	}
 	if snap.Process.VocabularyFrozenAt == "" {

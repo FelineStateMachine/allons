@@ -123,6 +123,9 @@ func pairedApps(t *testing.T) (a, b *App, wsA, wsB *Workspace) {
 	if err != nil {
 		t.Fatalf("open the workspace on bob: %v", err)
 	}
+	// Bob's database is a copy of alice's, so it also holds her sequence
+	// counter. See resetSequence.
+	resetSequence(t, wsB)
 	if wsA.ID() != wsB.ID() {
 		t.Fatalf("the two apps hold different workspaces: %s and %s",
 			wsA.ID().Short(), wsB.ID().Short())
@@ -201,6 +204,26 @@ func fingerprintOf(t *testing.T, ws *Workspace) [32]byte {
 	return f
 }
 
+// requireMember waits until a replica's capability is visible in ws — which for
+// a peer's grant means the operation conferring it has replicated and applied.
+func requireMember(t *testing.T, ws *Workspace, replica ReplicaID) {
+	t.Helper()
+	deadline := time.Now().Add(syncSettle)
+	for time.Now().Before(deadline) {
+		var n int
+		if err := ws.Read().QueryRowContext(context.Background(),
+			`SELECT COUNT(*) FROM members WHERE workspace_id = ? AND replica_id = ?`,
+			ws.ID(), replica[:]).Scan(&n); err != nil {
+			t.Fatalf("read the members list: %v", err)
+		}
+		if n == 1 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("%s is still not a member of %s after %s", replica.Short(), ws.ID().Short(), syncSettle)
+}
+
 // requireConverged waits until both workspaces agree about materialized state.
 func requireConverged(t *testing.T, a, b *Workspace) {
 	t.Helper()
@@ -243,6 +266,16 @@ func TestTwoAppsPairAndConverge(t *testing.T) {
 		t.Fatalf("redeem the offer: %v", err)
 	}
 
+	// Pairing carries a copy of the workspace and nothing else: it confers no
+	// capability, so at v0.2.0 bob is a device that holds the log and may not
+	// write to it (DESIGN.md §9.5's invitations are the mechanism that will; the
+	// v0.1.0 ticket predates them). Alice grants him, and the grant is an
+	// ordinary operation that has to reach him before he authors anything —
+	// otherwise his writes are stored unapplied and stay that way until
+	// something drains the quarantine.
+	admitReplica(t, wsA, wsB.impl.replicaID)
+	requireMember(t, wsB, wsB.impl.replicaID)
+
 	// Both author, so convergence is not one direction of a copy.
 	for i := int64(1); i <= 5; i++ {
 		inc(t, wsA, i)
@@ -262,10 +295,12 @@ func TestTwoAppsPairAndConverge(t *testing.T) {
 
 	// One reducer: alice's operations are in bob's log, applied, and bob holds
 	// them under alice's replica id. A second write path would have produced the
-	// rows above with no operations behind them.
+	// rows above with no operations behind them. Counted for the kind under test,
+	// because alice's log also holds her founding grant and the grant that
+	// admitted bob.
 	var applied, foreign int
 	if err := wsB.Read().QueryRowContext(ctx,
-		`SELECT COUNT(*), SUM(applied) FROM ops WHERE replica_id = ?`,
+		`SELECT COUNT(*), SUM(applied) FROM ops WHERE replica_id = ? AND kind = 'test.inc'`,
 		wsA.impl.replicaID).Scan(&foreign, &applied); err != nil {
 		t.Fatalf("read bob's log: %v", err)
 	}
@@ -295,11 +330,13 @@ func TestPairedAppsRecordHeadsAndAcknowledgements(t *testing.T) {
 		if err != nil {
 			t.Fatalf("heads: %v", err)
 		}
-		if heads[oplogReplica(wsA)] == 3 {
+		// Four: alice's founding grant is operation 1 (ROADMAP decision 3) and
+		// her three writes follow it.
+		if heads[oplogReplica(wsA)] == 4 {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("bob's head for alice is %d, want 3", heads[oplogReplica(wsA)])
+			t.Fatalf("bob's head for alice is %d, want 4", heads[oplogReplica(wsA)])
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -314,7 +351,7 @@ func TestPairedAppsRecordHeadsAndAcknowledgements(t *testing.T) {
 			`SELECT acked_seq FROM peer_acks
 			  WHERE workspace_id = ? AND peer_replica = ? AND replica_id = ?`,
 			wsA.ID(), wsB.impl.replicaID, wsA.impl.replicaID).Scan(&acked)
-		if err == nil && acked >= 3 {
+		if err == nil && acked >= 4 {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -476,8 +513,9 @@ func TestSyncWithoutATransportIsDefinedRatherThanFatal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Heads: %v", err)
 	}
-	if heads[oplogReplica(ws)] != 1 {
-		t.Errorf("head = %d, want 1", heads[oplogReplica(ws)])
+	// Two: the founding grant and the one write.
+	if heads[oplogReplica(ws)] != 2 {
+		t.Errorf("head = %d, want 2", heads[oplogReplica(ws)])
 	}
 	if err := e.SyncNow(ctx); err != nil {
 		t.Errorf("SyncNow on a workspace with no peers: %v", err)
@@ -528,9 +566,11 @@ func TestRetirePeerRefusesUntilMembershipExists(t *testing.T) {
 
 	// And no operation was authored. This is the assertion that matters: a
 	// refusal that had already written to the log would be the worst of both.
+	// The workspace's founding grant is not one it authored here, so the count
+	// is of retirements.
 	var ops int
 	if err := ws.Read().QueryRowContext(context.Background(),
-		`SELECT COUNT(*) FROM ops`).Scan(&ops); err != nil {
+		`SELECT COUNT(*) FROM ops WHERE kind = ?`, KindAuthRetire).Scan(&ops); err != nil {
 		t.Fatal(err)
 	}
 	if ops != 0 {

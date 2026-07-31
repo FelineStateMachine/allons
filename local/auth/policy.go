@@ -409,7 +409,27 @@ func authorizeGrant(p Policy, op oplog.Header, g Grant, m MembershipView) Decisi
 			g.Role, cert.Role)
 	}
 
-	if cert.SelfSigned() {
+	// Founding is "self-signed *and* naming its own author", not "self-signed".
+	//
+	// The two coincide at operation 1 and never again. Decision 3 (ROADMAP,
+	// "five readings of DESIGN") founds a workspace with a self-signed grant
+	// whose author is its own subject — the root of a trust chain is self-signed
+	// by construction. That makes the owner's certificate self-signed for the
+	// whole life of the workspace, because nobody outranks the owner and so
+	// nobody can ever issue it a different one.
+	//
+	// Testing only SelfSigned() therefore sends every grant the owner will ever
+	// issue down the founding branch, where it is forbidden for not being
+	// operation 1, and the workspace can never gain a second member.
+	//
+	// Narrowing it takes nothing on trust that was not taken before. A grant
+	// naming somebody else falls through to resolveActor, which reads the
+	// author's role out of the membership view; a self-signed certificate is a
+	// claim, not a capability, so a stranger who mints one conferring Owner on
+	// itself still resolves to no role at all. TestTheFounderCanAdmitSomebodyElse
+	// and TestASelfSignedCertificateStillConfersNothingOnAStranger are the two
+	// halves of that, and they fail in opposite directions.
+	if cert.SelfSigned() && g.Subject == op.ReplicaID {
 		return authorizeGenesis(op, g, cert, m)
 	}
 

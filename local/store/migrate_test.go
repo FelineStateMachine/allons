@@ -49,13 +49,16 @@ func TestFrameworkMigration(t *testing.T) {
 		}
 	})
 
+	// The literal tracks the highest-numbered file in
+	// local/store/migrations, so it moves whenever the framework gains one:
+	// 0001_framework, then 0002_identity at v0.2.0.
 	t.Run("records the framework version", func(t *testing.T) {
 		v, ok, err := db.Meta(ctx, store.FrameworkVersionKey)
 		if err != nil || !ok {
 			t.Fatalf("Meta(%s) = (%q, %v, %v)", store.FrameworkVersionKey, v, ok, err)
 		}
-		if v != "1" {
-			t.Errorf("%s = %q, want \"1\"", store.FrameworkVersionKey, v)
+		if v != "2" {
+			t.Errorf("%s = %q, want \"2\"", store.FrameworkVersionKey, v)
 		}
 	})
 
@@ -92,13 +95,14 @@ func TestMigrate(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Migrate: %v", err)
 		}
-		// Framework 1, then app 1 and 2. The axes are numbered independently,
-		// so the repeated 1 is expected rather than a collision.
-		if want := []int{1, 1, 2}; !equalInts(applied, want) {
+		// Framework 1 and 2, then app 1 and 2. The axes are numbered
+		// independently, so the repeated numbers are expected rather than a
+		// collision — which is the whole point of the assertion.
+		if want := []int{1, 2, 1, 2}; !equalInts(applied, want) {
 			t.Errorf("Migrate = %v, want %v", applied, want)
 		}
-		if v, _, _ := db.Meta(ctx, store.FrameworkVersionKey); v != "1" {
-			t.Errorf("%s = %q, want \"1\"", store.FrameworkVersionKey, v)
+		if v, _, _ := db.Meta(ctx, store.FrameworkVersionKey); v != "2" {
+			t.Errorf("%s = %q, want \"2\"", store.FrameworkVersionKey, v)
 		}
 		if v, _, _ := db.Meta(ctx, store.AppVersionKey); v != "2" {
 			t.Errorf("%s = %q, want \"2\"", store.AppVersionKey, v)

@@ -70,6 +70,9 @@ func (c *refreshCounter) Refresh(tx *sql.Tx, _ []EntityRef) error {
 // a month of somebody else's edits would.
 func batchOps(t *testing.T, ws *Workspace, author syntheticReplica, n int) []oplog.Envelope {
 	t.Helper()
+	// A peer's operations are authorized against the membership view now
+	// (DESIGN.md §7.4 step 5), and these are a member's. See syntheticReplica.admit.
+	author.admit(t, ws)
 	out := make([]oplog.Envelope, n)
 	for i := range out {
 		env := oplog.Envelope{
@@ -145,15 +148,19 @@ func TestApplyBatchMatchesOneAtATime(t *testing.T) {
 		t.Fatalf("pos = %d, want %d — the batch did not actually reduce", pos, ops)
 	}
 
-	// And the log holds the same operations, marked applied.
+	// And the log holds the same operations, marked applied. Counted for the
+	// authoring peer only: every workspace's log now also holds its own founding
+	// grant and the grant that admitted this peer (DESIGN.md §9.3, ROADMAP
+	// decision 3).
 	for _, ws := range []*Workspace{single, batched} {
 		var n int
 		if err := ws.Read().QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM ops WHERE applied = 1`).Scan(&n); err != nil {
+			`SELECT COUNT(*) FROM ops WHERE applied = 1 AND replica_id = ?`,
+			author.pub[:]).Scan(&n); err != nil {
 			t.Fatal(err)
 		}
 		if n != ops {
-			t.Fatalf("log holds %d applied operations, want %d", n, ops)
+			t.Fatalf("log holds %d applied operations from the peer, want %d", n, ops)
 		}
 	}
 }
@@ -261,11 +268,12 @@ func TestApplyBatchRejectionDoesNotAbortTheBatch(t *testing.T) {
 	}
 
 	var stored int
-	if err := ws.Read().QueryRowContext(ctx, `SELECT COUNT(*) FROM ops`).Scan(&stored); err != nil {
+	if err := ws.Read().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM ops WHERE replica_id = ?`, author.pub[:]).Scan(&stored); err != nil {
 		t.Fatal(err)
 	}
 	if stored != 9 {
-		t.Fatalf("the log holds %d operations, want 9 — a rejected operation must not be stored", stored)
+		t.Fatalf("the log holds %d of the peer's operations, want 9 — a rejected operation must not be stored", stored)
 	}
 }
 
@@ -294,7 +302,7 @@ func TestApplyBatchRollsBackAPartialReducer(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	author := newSyntheticReplica(t)
+	author := newSyntheticReplica(t).admit(t, ws)
 	envs := make([]oplog.Envelope, 3)
 	for i := range envs {
 		env := oplog.Envelope{

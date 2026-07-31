@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-//go:embed migrations/0001_framework.sql
+//go:embed migrations/0001_framework.sql migrations/0002_identity.sql
 var frameworkFS embed.FS
 
 // Migration is one numbered forward DDL step.
@@ -56,6 +56,7 @@ const (
 // this one.
 var frameworkMigrations = []Migration{
 	{Number: 1, Name: "framework", SQL: mustReadEmbedded("migrations/0001_framework.sql")},
+	{Number: 2, Name: "identity", SQL: mustReadEmbedded("migrations/0002_identity.sql")},
 }
 
 func mustReadEmbedded(name string) string {

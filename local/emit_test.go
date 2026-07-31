@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/FelineStateMachine/allons/local/auth"
 	"github.com/FelineStateMachine/allons/local/oplog"
 )
 
@@ -190,7 +191,11 @@ func TestSequencesAreGaplessAndDoNotBurnOnRollback(t *testing.T) {
 		}
 		seqs = append(seqs, s)
 	}
-	want := []int64{1, 2, 3, 4}
+	// Five, because operation 1 is the workspace's founding grant (ROADMAP
+	// decision 3): the assertion is that the sequence is gapless and that the
+	// rolled-back commit burned nothing, not that it starts at a particular
+	// operation.
+	want := []int64{1, 2, 3, 4, 5}
 	if len(seqs) != len(want) {
 		t.Fatalf("seqs = %v, want %v", seqs, want)
 	}
@@ -287,7 +292,8 @@ func TestTamperedOperationIsRejected(t *testing.T) {
 	}
 
 	var n int
-	if err := ws.Read().QueryRowContext(ctx, `SELECT COUNT(*) FROM ops`).Scan(&n); err != nil {
+	if err := ws.Read().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM ops WHERE kind = 'test.inc'`).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	if n != 0 {
@@ -376,8 +382,119 @@ func newSyntheticReplica(t *testing.T) syntheticReplica {
 	return syntheticReplica{priv: priv, pub: id}
 }
 
+// admit grants this replica editor in ws and returns it, so a test reads
+// `newSyntheticReplica(t).admit(t, ws)`.
+//
+// Every test that applies an operation from a synthetic peer predates
+// DESIGN.md §7.4 step 5 being implemented, and every one of them means "an
+// operation that arrived from a member of this workspace". Since v0.2.0 that has
+// to be said rather than assumed: an operation from a replica holding no
+// capability is stored unapplied and forwarded (ROADMAP decision 1), which is
+// the right answer and not the one those tests are about.
+//
+// The grant is authored by the workspace's own replica, which the founding grant
+// made owner (local/app_impl.go, foundWorkspace). It is idempotent, so the
+// envelope builders can call it without counting how many envelopes they build:
+// a second grant would be a second operation in a log some of these tests count.
+func (r syntheticReplica) admit(t *testing.T, ws *Workspace) syntheticReplica {
+	t.Helper()
+	admitReplica(t, ws, ReplicaID(r.pub))
+	return r
+}
+
+// admitReplica grants one key editor in ws, once, and delivers the grant by hand
+// to any other replica that has to know about it. See syntheticReplica.admit.
+//
+// alsoOn is what replication would do and these harnesses have no engine for:
+// a grant is an operation, and a peer that has not applied it does not hold the
+// capability it confers (DESIGN.md §9.2).
+func admitReplica(t testing.TB, ws *Workspace, replica ReplicaID, alsoOn ...*Workspace) {
+	t.Helper()
+	id, granted := grantNaming(t, ws, replica)
+	if !granted {
+		id = emitAuth(t, ws, auth.KindGrant,
+			grantPayload(t, ws, auth.SubjectKey(replica), auth.UserID{}, auth.RoleEditor, 0))
+
+		// Checked, because a grant emitted by a replica that holds no capability
+		// of its own is quarantined rather than refused (ROADMAP decision 1) and
+		// emitAuth would return without an error. A helper that let that pass
+		// would make every test built on it assert against a workspace where
+		// nothing had happened.
+		var applied int
+		if err := ws.Read().QueryRowContext(context.Background(),
+			`SELECT applied FROM ops WHERE op_id = ?`, id).Scan(&applied); err != nil {
+			t.Fatalf("the grant is not in the log: %v", err)
+		}
+		if applied != 1 {
+			t.Fatalf("the grant admitting %s was quarantined: the workspace's own replica %s "+
+				"holds no capability to confer one", replica.Short(), ws.impl.replicaID.Short())
+		}
+	}
+	if len(alsoOn) == 0 {
+		return
+	}
+	env := logEnvelope(t, ws, id)
+	for _, other := range alsoOn {
+		got, err := other.Apply(context.Background(), env)
+		if err != nil || (got != Applied && got != AlreadyApplied) {
+			t.Fatalf("deliver the grant to %s = %v, %v; want it applied",
+				other.impl.replicaID.Short(), got, err)
+		}
+	}
+}
+
+// grantNaming returns the operation that granted this key a capability in ws, if
+// one has been applied.
+func grantNaming(t testing.TB, ws *Workspace, replica ReplicaID) (OpID, bool) {
+	t.Helper()
+	var id OpID
+	err := ws.Read().QueryRowContext(context.Background(),
+		`SELECT h.op_id FROM membership_history h
+		   JOIN members m ON m.workspace_id = h.workspace_id AND m.replica_id = h.subject
+		  WHERE h.workspace_id = ? AND h.subject = ? AND h.kind = ?
+		  ORDER BY h.hlc DESC LIMIT 1`,
+		ws.ID(), replica[:], auth.KindGrant).Scan(&id)
+	if err != nil {
+		return OpID{}, false
+	}
+	return id, true
+}
+
+// resetSequence clears a copied workspace's replica sequence counter.
+//
+// Two harnesses here give a second device a workspace by copying the first
+// device's data directory and deleting the replica key, so the copy also
+// inherits `replica_seq` — which is the *first* device's counter. That row used
+// to say 1, because a fresh workspace had authored nothing, and the sharing did
+// not show. A workspace's first operation is now its founding grant (ROADMAP
+// decision 3), so it says 2, and the second device's first operation would be
+// sequence 2 with a permanent hole at 1. A hole is exactly what anti-entropy
+// re-requests forever (local/emit.go, advanceHead), so the second device's work
+// would never reach the first.
+func resetSequence(t testing.TB, ws *Workspace) {
+	t.Helper()
+	if err := ws.Commit(context.Background(), func(tx *Tx) error {
+		_, err := tx.Exec(`DELETE FROM replica_seq WHERE workspace_id = ?`, ws.ID())
+		return err
+	}); err != nil {
+		t.Fatalf("reset the copied sequence counter: %v", err)
+	}
+}
+
+// AdmitForTest is admitReplica for the external test package, which cannot
+// author framework vocabulary: Tx.Emit refuses a reserved kind by design
+// (local/emit.go) and there is no public API for conferring a role yet — the
+// membership commands are a later unit of v0.2.0. A benchmark whose peer holds
+// no capability measures the quarantine path rather than the reducer, so the
+// seam is here rather than in the benchmark.
+func AdmitForTest(t testing.TB, ws *Workspace, replica ReplicaID, alsoOn ...*Workspace) {
+	t.Helper()
+	admitReplica(t, ws, replica, alsoOn...)
+}
+
 func (r syntheticReplica) sign(t *testing.T, ws *Workspace, seq uint64, n int64) oplog.Envelope {
 	t.Helper()
+	r.admit(t, ws)
 	env := oplog.Envelope{
 		WorkspaceID: oplog.WorkspaceID(ws.ID()),
 		ReplicaID:   r.pub,
@@ -410,12 +527,18 @@ func (r syntheticReplica) signKind(t *testing.T, ws *Workspace, seq uint64, kind
 // authoredElsewhere builds an envelope signed by a *different* replica, so
 // applying it exercises the genuine inbound path rather than a shortcut. The
 // signature is real; only the authorship is synthetic.
+//
+// The sequence number is offset past the founding grant, which is this replica's
+// operation 1 in every workspace it creates (local/app_impl.go, foundWorkspace).
+// Without the offset the envelope collides with it on the (workspace, replica,
+// seq) uniqueness constraint and the insert is silently ignored — the operation
+// would appear to apply and would not be in the log.
 func authoredElsewhere(t *testing.T, ws *Workspace, n int64) oplog.Envelope {
 	t.Helper()
 	env := oplog.Envelope{
 		WorkspaceID: oplog.WorkspaceID(ws.ID()),
 		ReplicaID:   oplog.ReplicaID(ws.impl.replicaID),
-		Seq:         uint64(n),
+		Seq:         uint64(n) + 1,
 		HLC:         oplog.HLC(PackHLC(uint64(1_700_000_000_000+n), 0)),
 		SchemaVer:   1,
 		Kind:        "test.inc",
@@ -523,7 +646,19 @@ func TestVocabularyStatusMatchesBehaviour(t *testing.T) {
 	for i, status := range FrameworkVocabulary() {
 		outcome, err := ws.Apply(ctx, author.signKind(t, ws, uint64(i+1), status.Kind))
 		if err != nil {
-			t.Fatalf("apply %s: %v", status.Kind, err)
+			// The payload here is synthetic and decodes as nothing in
+			// particular, so a real reducer refuses it. That refusal is itself
+			// the evidence this test wants: an *unimplemented* kind never
+			// reaches a decoder, it quarantines on the way in. So a decode
+			// error proves the kind is implemented, and the only wrong outcome
+			// is a kind marked unimplemented that got far enough to complain
+			// about its bytes.
+			if !status.Implemented {
+				t.Errorf("%s is marked unimplemented but a reducer decoded its payload "+
+					"and rejected it (%v) — an unimplemented kind quarantines without "+
+					"ever looking at the bytes, so the flag is wrong", status.Kind, err)
+			}
+			continue
 		}
 		switch {
 		case status.Implemented && outcome == Quarantined:

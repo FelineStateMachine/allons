@@ -2,6 +2,7 @@ package codegen_test
 
 import (
 	"context"
+	"crypto/ed25519"
 	"fmt"
 	"io"
 	"io/fs"
@@ -15,6 +16,7 @@ import (
 	"github.com/FelineStateMachine/allons/internal/codegen/testdata/build/notes/gen"
 	"github.com/FelineStateMachine/allons/internal/codegen/testdata/build/notes/gen/notes"
 	"github.com/FelineStateMachine/allons/local"
+	"github.com/FelineStateMachine/allons/local/auth"
 	"github.com/FelineStateMachine/allons/local/oplog"
 )
 
@@ -90,7 +92,14 @@ func newReplicasWith(t testing.TB, n int, config func(i int, dir string) local.C
 		t.Fatalf("close the seed replica: %v", err)
 	}
 
+	// The seed's own keys, read before the copies overwrite them: the seed is the
+	// device that founded this workspace, so it is the only one that can confer a
+	// capability on the replicas below. See admitReplicas.
+	seedKey := readKey(t, filepath.Join(seedDir, "workspaces", id.String(), "keys", "replica.key"))
+	seedUserKey := readKey(t, filepath.Join(seedDir, "keys", "user.key"))
+
 	out := make([]*local.Workspace, n)
+	keys := make([]string, n)
 	for i := range out {
 		dir := filepath.Join(root, fmt.Sprintf("replica-%d", i))
 		copyTree(t, seedDir, dir)
@@ -106,9 +115,118 @@ func newReplicasWith(t testing.TB, n int, config func(i int, dir string) local.C
 		if !ok || w.ID() != id {
 			t.Fatalf("replica %d opened %v, want workspace %s", i, ok, id.Short())
 		}
+		// The copied database carries the seed's sequence counter, and the seed
+		// authored operation 1 — its founding grant. Left alone, this replica's
+		// first operation would be sequence 2 and its log would have a permanent
+		// hole at 1, which is what anti-entropy re-requests forever
+		// (local/emit.go, advanceHead).
+		if err := w.Commit(ctx, func(tx *local.Tx) error {
+			_, err := tx.Exec(`DELETE FROM replica_seq WHERE workspace_id = ?`, w.ID())
+			return err
+		}); err != nil {
+			t.Fatalf("reset replica %d's copied sequence counter: %v", i, err)
+		}
 		out[i] = w
+		keys[i] = filepath.Join(dir, "workspaces", id.String(), "keys", "replica.key")
 	}
+	admitReplicas(t, id, seedKey, seedUserKey, out, keys)
 	return out
+}
+
+// admitReplicas has the founding device grant every replica, and delivers each
+// grant to all of them.
+//
+// Since v0.2.0 an operation from a key that holds no capability is stored
+// unapplied rather than reduced (DESIGN.md §7.4 step 5, ROADMAP decision 1). The
+// seed's founding grant names the seed's own key, which no replica here holds,
+// so without this every replica would author into quarantine and the convergence
+// assertions would compare empty databases.
+//
+// The envelopes are built and signed here because there is no public API for
+// conferring a role yet: Tx.Emit refuses framework vocabulary by design, and the
+// invitation flow of §9.5 — which this comment block has always said would
+// replace the directory copy — is the rest of v0.2.0. Every replica applies
+// every grant, so all of them share one membership history whatever order
+// operations arrive in afterwards.
+func admitReplicas(t testing.TB, id local.WorkspaceID, seedKey, seedUserKey ed25519.PrivateKey,
+	ws []*local.Workspace, keys []string) {
+	t.Helper()
+	ctx := context.Background()
+
+	var founder oplog.ReplicaID
+	copy(founder[:], seedKey.Public().(ed25519.PublicKey))
+	var user auth.UserID
+	copy(user[:], seedUserKey.Public().(ed25519.PublicKey))
+
+	cert := auth.Cert{
+		Workspace:   oplog.WorkspaceID(id),
+		Subject:     founder,
+		SubjectUser: user,
+		Role:        auth.RoleOwner,
+	}
+	// Signed by the user key rather than by the replica key: a self-signed
+	// certificate is the root of a chain, and auth.Authorize reads one carried by
+	// a grant that is not operation 1 as a second founding and forbids it.
+	if err := cert.Sign(seedUserKey); err != nil {
+		t.Fatalf("sign the founder's capability: %v", err)
+	}
+
+	// Above the founding grant's own reading, which is a wall-clock one.
+	hlc := uint64(time.Now().UnixMilli()+1) << 16
+	envs := make([]oplog.Envelope, 0, len(ws))
+	for i := range ws {
+		hlc++
+		env := oplog.Envelope{
+			WorkspaceID: oplog.WorkspaceID(id),
+			ReplicaID:   founder,
+			Seq:         uint64(i) + 2, // 1 is the founding grant
+			HLC:         oplog.HLC(hlc),
+			SchemaVer:   gen.Schema().AppSchemaVersion,
+			Kind:        auth.KindGrant,
+			Payload: auth.Grant{
+				Subject:     replicaOf(t, keys[i]),
+				SubjectUser: user,
+				Role:        auth.RoleEditor,
+				IssuerCert:  cert.Marshal(),
+			}.Marshal(),
+		}
+		if err := env.Sign(seedKey); err != nil {
+			t.Fatalf("sign the grant for replica %d: %v", i, err)
+		}
+		envs = append(envs, env)
+	}
+
+	for _, env := range envs {
+		for _, w := range ws {
+			got, err := w.Apply(ctx, env)
+			if err != nil || (got != local.Applied && got != local.AlreadyApplied) {
+				t.Fatalf("deliver a grant to %s = %v, %v; want it applied", w.ID().Short(), got, err)
+			}
+		}
+	}
+}
+
+// replicaOf derives a replica's signing identity from the key the app minted for
+// it, which is the subject of the grant that admits it.
+//
+// Read from the key file rather than from `local_identity`: that row is part of
+// the copied database and still names the seed, which is exactly the sort of
+// mistake this whole file exists to catch — granting the seed a second, lower
+// role would demote the only device that can grant anything.
+func replicaOf(t testing.TB, keyPath string) oplog.ReplicaID {
+	t.Helper()
+	var out oplog.ReplicaID
+	copy(out[:], readKey(t, keyPath).Public().(ed25519.PublicKey))
+	return out
+}
+
+func readKey(t testing.TB, path string) ed25519.PrivateKey {
+	t.Helper()
+	seed, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return ed25519.NewKeyFromSeed(seed)
 }
 
 func copyTree(t testing.TB, src, dst string) {
@@ -141,11 +259,18 @@ func copyTree(t testing.TB, src, dst string) {
 // what makes the test exercise the log's round trip too: a column stored with
 // the wrong width would produce a signature that no longer verifies, and every
 // delivery below would fail.
+// operations returns the application's operations in this log.
+//
+// The framework's own are excluded — the founding grant and the grants that
+// admitted these replicas (see admitReplicas) — because every assertion built on
+// this counts what the *model* authored. Delivering them again would be harmless
+// and counting them is not: a threshold expressed as a fraction of the workload
+// would quietly move with the number of devices.
 func operations(t testing.TB, ws *local.Workspace) []oplog.Envelope {
 	t.Helper()
 	rows, err := ws.Read().QueryContext(context.Background(),
 		`SELECT op_id, workspace_id, replica_id, seq, hlc, schema_ver, epoch_id, kind, payload, signature
-		   FROM ops WHERE workspace_id = ? ORDER BY replica_id, seq`, ws.ID())
+		   FROM ops WHERE workspace_id = ? AND kind NOT LIKE 'auth.%' ORDER BY replica_id, seq`, ws.ID())
 	if err != nil {
 		t.Fatalf("read the operation log: %v", err)
 	}
@@ -591,10 +716,12 @@ func TestEveryMutationIsAnOperationAndNothingElseWrites(t *testing.T) {
 	}
 }
 
+// opKinds is the kinds this workspace's log holds, framework vocabulary aside.
+// See operations.
 func opKinds(t testing.TB, ws *local.Workspace) []string {
 	t.Helper()
 	rows, err := ws.Read().QueryContext(context.Background(),
-		`SELECT kind FROM ops WHERE workspace_id = ? ORDER BY seq`, ws.ID())
+		`SELECT kind FROM ops WHERE workspace_id = ? AND kind NOT LIKE 'auth.%' ORDER BY seq`, ws.ID())
 	if err != nil {
 		t.Fatal(err)
 	}

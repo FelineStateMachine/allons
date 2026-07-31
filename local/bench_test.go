@@ -155,6 +155,11 @@ type workload struct {
 	seq    uint64
 	hlc    uint64
 	ids    []local.ID
+
+	// admitted records that the authoring peer holds a capability in ws. A peer
+	// that holds none has its operations stored unapplied (DESIGN.md §7.4 step
+	// 5), which measures the quarantine path rather than the reducer.
+	admitted bool
 }
 
 func newWorkload(ws *local.Workspace, author peer) *workload {
@@ -164,6 +169,10 @@ func newWorkload(ws *local.Workspace, author peer) *workload {
 // next returns the next n envelopes, signed.
 func (w *workload) next(tb testing.TB, n int) []oplog.Envelope {
 	tb.Helper()
+	if !w.admitted {
+		local.AdmitForTest(tb, w.ws, local.ReplicaID(w.author.pub))
+		w.admitted = true
+	}
 	out := make([]oplog.Envelope, 0, n)
 	schemaVer := gen.Schema().AppSchemaVersion
 
@@ -641,6 +650,10 @@ func TestBatchMatchesSingleApplyOnTheGeneratedModel(t *testing.T) {
 	// diverge for a reason that has nothing to do with batching.
 	single, batched := twinReplicas(t)
 	author := newPeer(t)
+	// The peer is a member of both replicas: the grant is authored on the one
+	// that founded the workspace and delivered to the other, which is what
+	// replication would do (DESIGN.md §9.2).
+	local.AdmitForTest(t, single, local.ReplicaID(author.pub), batched)
 	envs := newWorkload(single, author).next(t, ops)
 
 	for _, env := range envs {
@@ -713,8 +726,15 @@ func twinReplicas(t *testing.T) (*local.Workspace, *local.Workspace) {
 	for i := range out {
 		dir := filepath.Join(root, fmt.Sprintf("replica-%d", i))
 		copyTree(t, seedDir, dir)
-		if err := os.Remove(filepath.Join(dir, "workspaces", id.String(), "keys", "replica.key")); err != nil {
-			t.Fatalf("clear replica %d's copied key: %v", i, err)
+		// Replica 0 keeps the copied key, so it is the device that founded this
+		// workspace and holds the capability its founding grant conferred
+		// (ROADMAP decision 3); replica 1 gets a new key, which is what makes the
+		// two two devices. Clearing both would leave a workspace whose owner's key
+		// exists nowhere and whose operations would all be stored unapplied.
+		if i > 0 {
+			if err := os.Remove(filepath.Join(dir, "workspaces", id.String(), "keys", "replica.key")); err != nil {
+				t.Fatalf("clear replica %d's copied key: %v", i, err)
+			}
 		}
 		app, err := local.Open(ctx, gateConfig(dir, true))
 		if err != nil {

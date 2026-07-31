@@ -168,6 +168,14 @@ func (f *feed) Migrate(tx *sql.Tx) error {
 }
 
 func (f *feed) Apply(tx *sql.Tx, h OpHeader, payload []byte) error {
+	// A feed is over one model's operations, and this one is over test.tag. The
+	// filter is not decoration: a workspace's log also holds the framework's own
+	// membership operations — the founding grant every workspace opens with
+	// (ROADMAP decision 3) and any later grant — and a feed that counted those
+	// would be counting something no reader asked for.
+	if h.Kind != "test.tag" {
+		return nil
+	}
 	f.applies++
 	_, err := tx.Exec(
 		`INSERT OR REPLACE INTO activity (workspace_id, hlc, replica_id, seq, kind)
@@ -431,9 +439,10 @@ func TestAnOpProjectionDoesNotReplayFromZeroOnRestart(t *testing.T) {
 	}
 
 	// And the cursor is honoured rather than merely present: rewound to just
-	// after the first operation, the reopen feeds it exactly the remaining
-	// three.
-	first := firstPosition(t, ws)
+	// after the first tag operation, the reopen feeds it exactly the remaining
+	// three. The first *operation* is the founding grant, which this feed does
+	// not count, so the position has to name the first one it does.
+	first := firstTagPosition(t, ws)
 	if err := ws.Commit(ctx, func(tx *Tx) error {
 		return setMeta(tx.ctx, tx.sqlTx, projectionPositionKey+"activity", first.encode())
 	}); err != nil {
@@ -455,6 +464,20 @@ func TestAnOpProjectionDoesNotReplayFromZeroOnRestart(t *testing.T) {
 	if entries != 4 {
 		t.Errorf("the feed holds %d entries after a resume, want 4", entries)
 	}
+}
+
+// firstTagPosition is firstPosition for the first operation the feed under test
+// actually counts, skipping the framework's own.
+func firstTagPosition(t *testing.T, ws *Workspace) position {
+	t.Helper()
+	var hlc, seq int64
+	var rep ReplicaID
+	if err := ws.Read().QueryRowContext(context.Background(),
+		`SELECT hlc, replica_id, seq FROM ops WHERE workspace_id = ? AND kind = 'test.tag'
+		  ORDER BY hlc, replica_id, seq LIMIT 1`, ws.ID()).Scan(&hlc, &rep, &seq); err != nil {
+		t.Fatalf("read the first tag operation: %v", err)
+	}
+	return position{HLC: HLC(hlc), Replica: rep, Seq: uint64(seq)}
 }
 
 func firstPosition(t *testing.T, ws *Workspace) position {
@@ -497,7 +520,8 @@ func TestAFailingProjectionRollsBackTheOperation(t *testing.T) {
 	if items != 0 {
 		t.Error("the row is there — the reduction committed without its projection")
 	}
-	if err := ws.Read().QueryRowContext(ctx, `SELECT COUNT(*) FROM ops`).Scan(&ops); err != nil {
+	if err := ws.Read().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM ops WHERE kind = 'test.tag'`).Scan(&ops); err != nil {
 		t.Fatal(err)
 	}
 	if ops != 0 {
@@ -529,10 +553,19 @@ func TestAFailingOpProjectionRollsBackTheOperation(t *testing.T) {
 
 type brokenFeed struct{}
 
-func (brokenFeed) Name() string                          { return "broken" }
-func (brokenFeed) Version() int                          { return 1 }
-func (brokenFeed) Migrate(*sql.Tx) error                 { return nil }
-func (brokenFeed) Apply(*sql.Tx, OpHeader, []byte) error { return errors.New("no") }
+func (brokenFeed) Name() string          { return "broken" }
+func (brokenFeed) Version() int          { return 1 }
+func (brokenFeed) Migrate(*sql.Tx) error { return nil }
+
+// It fails for the operation under test and not for the framework's membership
+// operations, which every workspace's log now begins with: a projection that
+// refused those would fail during Open, before the test has emitted anything.
+func (brokenFeed) Apply(_ *sql.Tx, h OpHeader, _ []byte) error {
+	if h.Kind != "test.tag" {
+		return nil
+	}
+	return errors.New("no")
+}
 
 // ── the fingerprint boundary ────────────────────────────────────────────────
 
@@ -599,12 +632,16 @@ func TestProjectionHorizonNamesTheOldestReachableOperation(t *testing.T) {
 	ctx := context.Background()
 	_, ws := projectionApp(t, t.TempDir(), &feed{version: 1})
 
-	empty, err := ws.ProjectionHorizon(ctx)
+	// A workspace is never empty: its first operation is the founding grant
+	// (ROADMAP decision 3), so the horizon of a workspace nobody has written to
+	// is that grant's clock rather than zero.
+	opened, err := ws.ProjectionHorizon(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !empty.IsZero() {
-		t.Errorf("the horizon of an empty log is %s, want the zero clock", empty)
+	if opened != firstPosition(t, ws).HLC {
+		t.Errorf("the horizon of a freshly created workspace is %s, want its founding grant's clock %s",
+			opened, firstPosition(t, ws).HLC)
 	}
 
 	for range 3 {

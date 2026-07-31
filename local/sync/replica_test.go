@@ -11,11 +11,13 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	stdsync "sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/FelineStateMachine/allons/local"
+	"github.com/FelineStateMachine/allons/local/auth"
 	"github.com/FelineStateMachine/allons/local/oplog"
 	sync "github.com/FelineStateMachine/allons/local/sync"
 )
@@ -188,7 +190,22 @@ func newReplica(t *testing.T, template string, id local.WorkspaceID) *replica {
 		t.Fatalf("open workspace: %v", err)
 	}
 
+	// The copied database also carries the template's sequence counter, which is
+	// the *template's* — and the template has authored operation 1, its founding
+	// grant. Left alone, this replica's first operation would be sequence 2 and
+	// its log would have a permanent hole at 1, which anti-entropy re-requests
+	// forever (local/emit.go, advanceHead) so its work would never reach anybody.
+	if err := ws.Commit(context.Background(), func(tx *local.Tx) error {
+		_, err := tx.Exec(`DELETE FROM replica_seq WHERE workspace_id = ?`, ws.ID())
+		return err
+	}); err != nil {
+		t.Fatalf("reset the copied sequence counter: %v", err)
+	}
+
+	// The founding device grants the new one. See the founder type: without a
+	// capability every operation this replica authors would be stored unapplied.
 	r := &replica{t: t, app: app, ws: ws, key: key, id: rid}
+	loadFounder(t, template, id).grant(t, r)
 	r.log = &wsLog{
 		ws: ws,
 		desc: sync.Descriptor{
@@ -449,4 +466,141 @@ func writeKey(t *testing.T, path string, seed []byte) {
 	if err := os.WriteFile(path, seed, 0o600); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// ── membership, for a harness that has no invitation flow ───────────────────
+//
+// Every replica here is a copy of one template workspace with a fresh signing
+// key, and since v0.2.0 a key that holds no capability has its operations stored
+// unapplied rather than reduced (DESIGN.md §7.4 step 5, ROADMAP decision 1). The
+// template's founding grant names the template's own key, so without something
+// below every replica in this file would author into quarantine and every
+// convergence assertion would be comparing two empty databases.
+//
+// What this does is what an invitation will do by the end of v0.2.0: the device
+// that founded the workspace grants each new device, as an ordinary signed
+// operation, and that operation is delivered to every replica built from the
+// same template. It is written out by hand because there is no public API for
+// conferring a role yet — Tx.Emit refuses framework vocabulary by design and
+// Workspace.Invite does not exist — so the harness signs the envelope itself.
+// This is the one thing here that a real invitation flow would replace.
+
+// founder is the template's own device: the key that founded the workspace, and
+// so the only one that may confer a capability on anybody else.
+type founder struct {
+	key     ed25519.PrivateKey
+	userKey ed25519.PrivateKey
+	id      oplog.ReplicaID
+	ws      local.WorkspaceID
+
+	nextSeq  uint64
+	hlc      uint64
+	issued   []oplog.Envelope
+	replicas []*replica
+}
+
+// founders is keyed by template directory, because newReplica is given only
+// that. The mutex covers tests that build replicas in parallel.
+var (
+	foundersMu stdsync.Mutex
+	founders   = map[string]*founder{}
+)
+
+// loadFounder reads the template's own keys, which the copies overwrite.
+func loadFounder(t *testing.T, dir string, id local.WorkspaceID) *founder {
+	t.Helper()
+	foundersMu.Lock()
+	defer foundersMu.Unlock()
+	if f, ok := founders[dir]; ok {
+		return f
+	}
+	f := &founder{
+		key:     readKey(t, filepath.Join(dir, "workspaces", id.String(), "keys", "replica.key")),
+		userKey: readKey(t, filepath.Join(dir, "keys", "user.key")),
+		ws:      id,
+		// The founding grant is operation 1 and its HLC is the template's own,
+		// which is a wall-clock reading; starting well above it keeps every grant
+		// authored here later than the operation it descends from.
+		nextSeq: 1,
+		hlc:     uint64(time.Now().UnixMilli()+1) << 16,
+	}
+	copy(f.id[:], f.key.Public().(ed25519.PublicKey))
+	founders[dir] = f
+	return f
+}
+
+// grant authors one grant from the founder and delivers it to every replica
+// built from this template, new and old. A capability a peer has not applied
+// authorizes nothing on that peer's side, and these tests move operations
+// between replicas by hand as often as through an engine.
+func (f *founder) grant(t *testing.T, r *replica) {
+	t.Helper()
+	foundersMu.Lock()
+	defer foundersMu.Unlock()
+
+	var user auth.UserID
+	copy(user[:], f.userKey.Public().(ed25519.PublicKey))
+
+	cert := auth.Cert{
+		Workspace:   oplog.WorkspaceID(f.ws),
+		Subject:     f.id,
+		SubjectUser: user,
+		Role:        auth.RoleOwner,
+	}
+	// Signed by the user key rather than by the replica key. A self-signed
+	// certificate is the root of a chain, and auth.Authorize reads one carried by
+	// a grant that is not operation 1 as a second founding and forbids it — see
+	// the note on grantPayload in local/membership_test.go.
+	if err := cert.Sign(f.userKey); err != nil {
+		t.Fatalf("sign the founder's capability: %v", err)
+	}
+
+	f.nextSeq++
+	f.hlc++
+	env := oplog.Envelope{
+		WorkspaceID: oplog.WorkspaceID(f.ws),
+		ReplicaID:   f.id,
+		Seq:         f.nextSeq,
+		HLC:         oplog.HLC(f.hlc),
+		SchemaVer:   1,
+		Kind:        auth.KindGrant,
+		Payload: auth.Grant{
+			Subject:     r.id,
+			SubjectUser: user,
+			Role:        auth.RoleEditor,
+			IssuerCert:  cert.Marshal(),
+		}.Marshal(),
+	}
+	if err := env.Sign(f.key); err != nil {
+		t.Fatalf("sign the grant: %v", err)
+	}
+
+	// The newcomer first receives every grant issued before it existed, then the
+	// new grant goes to everybody. After this every replica holds the same
+	// membership operations, whichever order they were built in.
+	for _, prior := range f.issued {
+		applyGrant(t, r, prior)
+	}
+	f.replicas = append(f.replicas, r)
+	f.issued = append(f.issued, env)
+	for _, target := range f.replicas {
+		applyGrant(t, target, env)
+	}
+}
+
+func applyGrant(t *testing.T, r *replica, env oplog.Envelope) {
+	t.Helper()
+	got, err := r.ws.Apply(context.Background(), env)
+	if err != nil || (got != local.Applied && got != local.AlreadyApplied) {
+		t.Fatalf("deliver a grant to %s = %v, %v; want it applied", r.id.Short(), got, err)
+	}
+}
+
+func readKey(t *testing.T, path string) ed25519.PrivateKey {
+	t.Helper()
+	seed, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return ed25519.NewKeyFromSeed(seed)
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/FelineStateMachine/allons/local/auth"
 	"github.com/FelineStateMachine/allons/local/oplog"
 )
 
@@ -147,7 +148,49 @@ func (tx *Tx) apply(env oplog.Envelope) (ApplyResult, error) {
 			fmt.Sprintf("operation is for workspace %s", env.WorkspaceID.Short()))
 	}
 
-	// 3. Can we interpret it? An unknown kind, or one whose schema version is
+	// 3. Authorize (DESIGN.md §7.4 step 5), against the membership view as of
+	//    this operation's HLC and not as of now — which is what makes a
+	//    forwarded operation verifiable long after its author disconnects
+	//    (§9.2), and what a retroactive revocation depends on (§9.4).
+	//
+	//    Before step 4 rather than after it, because §7.4 puts step 5 above its
+	//    step 6: an operation this build cannot interpret is still an operation
+	//    somebody authored, and asking "may they?" does not need a reducer. The
+	//    practical difference is confined to material that Forbid catches —
+	//    forged bytes of an unknown kind are refused here instead of being
+	//    stored and forwarded as a mixed-version relay would.
+	//
+	//    Only the three dispositions, and no boolean anywhere near them: see
+	//    auth.Disposition for why the collapse to "not admitted, therefore
+	//    refuse" is the bug that costs convergence.
+	switch d, err := tx.authorize(headerFrom(env), env.Payload); {
+	case err != nil:
+		// A storage failure, reported as a storage failure. The view answers
+		// "nothing is known" when it cannot read, which would quarantine — an
+		// unreadable disk must not be recorded as an unauthorized peer.
+		return Rejected, err
+	case d.Disposition == auth.Forbid:
+		// The only disposition that refuses, and it is reachable only from the
+		// operation's own bytes — a forged certificate, a self-contradictory
+		// enrollment, an expiry the operation's own HLC is past. Nothing
+		// arriving later changes any of those, so nothing is stored and the
+		// sender earns a strike (DESIGN.md §8.4).
+		return Rejected, Reject(ReasonUnauthorized, d.Reason)
+	case d.Disposition != auth.Admit:
+		// Quarantine, and whatever a later build adds. ROADMAP decision 1
+		// overrules §7.4's literal `Reject(Unauthorized)` here: a rejected
+		// operation is never inserted, so `contiguous_seq` stalls at the gap
+		// (see advanceHead), anti-entropy re-requests it forever, and because
+		// `contiguous_seq` feeds `peer_acks` the compaction floor never
+		// advances. Storing it unapplied costs a row and forwards it; the
+		// drain re-examines it when the grant arrives.
+		if err := tx.insertOp(env, false); err != nil {
+			return Rejected, err
+		}
+		return Quarantined, nil
+	}
+
+	// 4. Can we interpret it? An unknown kind, or one whose schema version is
 	//    beyond what our reducer declares readable, is stored unapplied rather
 	//    than guessed at — which is what turns an out-of-date peer from a
 	//    liability into a relay (DESIGN.md §10.2).
@@ -165,7 +208,7 @@ func (tx *Tx) apply(env oplog.Envelope) (ApplyResult, error) {
 		return Quarantined, nil
 	}
 
-	// 4. Reduce. One reducer, one transaction, local and remote alike. The
+	// 5. Reduce. One reducer, one transaction, local and remote alike. The
 	//    reducer's report of what it wrote is what a state-derived projection
 	//    refreshes from, and this is the only place it can be collected: the
 	//    local path has a repository behind it that could have said, and the
@@ -179,7 +222,20 @@ func (tx *Tx) apply(env oplog.Envelope) (ApplyResult, error) {
 		return Rejected, err
 	}
 
-	// 4a. Op-derived projections see the operation in the transaction that
+	// 5b. A revocation may invalidate operations already applied, and unwinding
+	//     those is §9.4's re-evaluation pass — in this transaction, because a
+	//     revocation that landed and an unwinding that did not would leave the
+	//     workspace holding state its own membership records say is
+	//     unauthorized. It does nothing for every other kind.
+	//
+	//     After the reducer rather than before it: the pass asks the membership
+	//     view whether each candidate is still authorized, and the revocation
+	//     has to be in `membership_history` for that answer to include it.
+	if err := tx.reevaluate(headerFrom(env), env.Payload); err != nil {
+		return Rejected, err
+	}
+
+	// 5a. Op-derived projections see the operation in the transaction that
 	//     reduced it, so a query never observes materialized state and a
 	//     projection out of step with each other. One that fails takes the
 	//     operation down with it, which is the only outcome that keeps that
@@ -188,7 +244,7 @@ func (tx *Tx) apply(env oplog.Envelope) (ApplyResult, error) {
 		return Rejected, err
 	}
 
-	// 5. Queue the effects this operation triggers, in this transaction. The
+	// 6. Queue the effects this operation triggers, in this transaction. The
 	//    duplicate check at step 1 means an operation delivered twice reaches
 	//    here once, and the outbox's own uniqueness constraint catches the
 	//    case it does not — belt and braces, because an effect that fires
@@ -197,12 +253,48 @@ func (tx *Tx) apply(env oplog.Envelope) (ApplyResult, error) {
 		return Rejected, err
 	}
 
-	// 6. Fold the reading into our clock so anything we author afterwards
+	// 7. Fold the reading into our clock so anything we author afterwards
 	//    sorts above what we have seen. Only for accepted operations: doing it
 	//    for rejected ones would let a peer with a broken clock drag ours
 	//    forward by sending garbage.
 	tx.ws.clock.Observe(HLC(env.HLC))
 	return Applied, nil
+}
+
+// authorize asks DESIGN.md §7.4 step 5's question, and it is the only place in
+// this package that asks it.
+//
+// One function, reached from both apply paths — tx.apply above and the
+// quarantine drain in quarantine.go — because ROADMAP decision 2 is precisely
+// that there must not be two entry points into the reducers with different
+// trust. A v0.1.0 replica quarantines-and-forwards `auth.*` operations it cannot
+// interpret, and quarantine forwards, so the backlog an upgraded workspace
+// drains may hold anything from anyone.
+//
+// The view is built per call and thrown away, which is what auth.Snapshot's
+// contract requires of any membership view: it memoizes its reads, so two
+// questions asked of one view get answers from one snapshot, and §9.4's
+// re-evaluation replays those questions expecting the same answers. It reads
+// through the transaction handle, so a grant reduced a moment ago in this same
+// transaction is visible to the operation that depends on it.
+//
+// The policy is the default. DESIGN.md §3.3 permits an application to supply its
+// own — "authors override per-kind or per-workspace by supplying their own
+// Policy" — and Config has no field for one. Adding that field is config.go's
+// and app_impl.go's to do, not this unit's, so it is reported rather than
+// invented here.
+func (tx *Tx) authorize(h OpHeader, payload []byte) (auth.Decision, error) {
+	view := newMembershipView(tx.ctx, tx.sqlTx, tx.ws.id)
+	d := auth.Authorize(auth.DefaultPolicy{}, authHeader(h), payload, view)
+	// Checked after the decision, not before it: MembershipView's methods
+	// cannot return an error — they are pure questions about a snapshot — so a
+	// database that cannot be read answers "nothing is known", which
+	// quarantines. Safe, and silent. This is what turns that silence back into
+	// the storage failure it was (local/membership.go, membershipView.err).
+	if err := view.Err(); err != nil {
+		return auth.Decision{}, err
+	}
+	return d, nil
 }
 
 func (tx *Tx) insertOp(env oplog.Envelope, applied bool) error {

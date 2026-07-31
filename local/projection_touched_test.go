@@ -239,6 +239,8 @@ func tagEnvelope(t *testing.T, ws *Workspace, author syntheticReplica, seq uint6
 
 func kindEnvelope(t *testing.T, ws *Workspace, author syntheticReplica, seq uint64, kind string, payload []byte) oplog.Envelope {
 	t.Helper()
+	// See syntheticReplica.admit: these are operations from a member.
+	author.admit(t, ws)
 	env := oplog.Envelope{
 		WorkspaceID: oplog.WorkspaceID(ws.ID()),
 		ReplicaID:   author.pub,
@@ -405,7 +407,10 @@ func TestTheLocalAndRemotePathsReportTheSameSet(t *testing.T) {
 	}
 
 	// The remote path: the identical envelope, read back out of the log the
-	// commit wrote it to, applied on a replica that has never seen it.
+	// commit wrote it to, applied on a replica that has never seen it. The
+	// authoring replica founded this workspace, so the receiving copy holds the
+	// grant that authorizes it (DESIGN.md §7.4 step 5, §9.2's "the receiver needs
+	// only the op and the replicated membership history").
 	env := logEnvelope(t, authoring, opID)
 	if got, err := receiving.Apply(ctx, env); err != nil || got != Applied {
 		t.Fatalf("Apply on the receiving replica = %v, %v; want Applied", got, err)
@@ -465,13 +470,28 @@ func touchedTwins(t *testing.T, build func(dir string) Config) (*Workspace, *Wor
 	for i := range out {
 		dir := filepath.Join(root, fmt.Sprintf("replica-%d", i))
 		copyDir(t, seedDir, dir)
-		if err := os.Remove(filepath.Join(dir, "workspaces", id.String(), "keys", "replica.key")); err != nil {
-			t.Fatalf("clear replica %d's copied key: %v", i, err)
+		// Replica 0 keeps the copied key, so it *is* the device that founded this
+		// workspace and holds the capability the founding grant conferred
+		// (ROADMAP decision 3). Replica 1 gets a new key, which is what makes the
+		// two genuinely two devices. Clearing both would leave a workspace whose
+		// owner's key exists nowhere, and every operation either of them authored
+		// would be stored unapplied — a harness that could not exercise the
+		// reducer at all.
+		newKey := i > 0
+		if newKey {
+			if err := os.Remove(filepath.Join(dir, "workspaces", id.String(), "keys", "replica.key")); err != nil {
+				t.Fatalf("clear replica %d's copied key: %v", i, err)
+			}
 		}
 		app := openTestApp(t, build(dir))
 		w, ok := app.Active()
 		if !ok || w.ID() != id {
 			t.Fatalf("replica %d opened %v, want workspace %s", i, ok, id.Short())
+		}
+		if newKey {
+			// A new key on a copied database inherits the other device's
+			// sequence counter. See resetSequence.
+			resetSequence(t, w)
 		}
 		out[i] = w
 	}
@@ -508,7 +528,7 @@ func copyDir(t *testing.T, src, dst string) {
 
 // logEnvelope reads one operation back out of the log as the envelope it
 // arrived as, which is what a peer would have been sent.
-func logEnvelope(t *testing.T, ws *Workspace, id OpID) oplog.Envelope {
+func logEnvelope(t testing.TB, ws *Workspace, id OpID) oplog.Envelope {
 	t.Helper()
 	var (
 		env                 oplog.Envelope

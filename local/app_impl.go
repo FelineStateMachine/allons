@@ -12,8 +12,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/FelineStateMachine/allons/local/auth"
 	"github.com/FelineStateMachine/allons/local/diag"
 	"github.com/FelineStateMachine/allons/local/events"
+	"github.com/FelineStateMachine/allons/local/oplog"
 	"lukechampine.com/blake3"
 )
 
@@ -146,6 +148,15 @@ func open(ctx context.Context, cfg Config) (*App, error) {
 		}
 	}
 
+	// The framework's own reducers join the application's here, once, and a
+	// collision refuses to start rather than letting either side win quietly.
+	// See Schema.reducerRegistry for why the union lives on appImpl and not on
+	// the Schema value the application handed over.
+	reducers, err := cfg.Schema.reducerRegistry()
+	if err != nil {
+		return nil, err
+	}
+
 	a := &appImpl{
 		cfg:         cfg,
 		dataDir:     dataDir,
@@ -155,7 +166,7 @@ func open(ctx context.Context, cfg Config) (*App, error) {
 		user:        user,
 		index:       index,
 		open:        make(map[WorkspaceID]*workspaceImpl),
-		reducers:    cfg.Schema.Reducers,
+		reducers:    reducers,
 		projections: cfg.Schema.Projections,
 		bus: events.NewBus(events.Options{
 			Now: cfg.Clock,
@@ -403,12 +414,87 @@ func (a *appImpl) createWorkspace(ctx context.Context, name string) (*Workspace,
 	if err != nil {
 		return nil, err
 	}
+
+	// The workspace's first operation founds it. Before the index entry, and
+	// before this function returns, because nothing that can author an
+	// application operation may run first: the founding grant is only a founding
+	// grant at `seq == 1`, and a workspace whose creator holds no capability
+	// cannot write at all (DESIGN.md §7.4 step 5).
+	if err := foundWorkspace(ctx, w.impl); err != nil {
+		// Undo the creation rather than hand back a workspace that will
+		// quarantine everything its owner writes. Leaving the directory would
+		// leave something that cannot be repaired by reopening it: operation 1
+		// is claimed once per replica per workspace, so a second attempt at
+		// founding is not a founding at all.
+		_ = w.impl.close(ctx)
+		_ = os.RemoveAll(dir)
+		return nil, err
+	}
+
 	if err := a.index.add(indexEntry{ID: id, Name: name, CreatedAt: a.now().UnixMilli()}); err != nil {
 		return nil, err
 	}
 	a.log.Info("workspace created",
 		slog.String("workspace", id.Short()), slog.String("name", name))
 	return w, nil
+}
+
+// foundWorkspace emits the self-signed `auth.grant` that makes the creating
+// replica this workspace's first owner: ROADMAP decision 3, and the root of the
+// trust chain DESIGN.md §9.1's capability row has to start somewhere.
+//
+// It is a real operation — signed, logged, reduced, replicable — and it is
+// authorized by exactly the rule every other operation is authorized by. There
+// is no "there are no members yet" branch here or in local/auth: the grant is
+// admitted because auth.Authorize's genesis rule recognises a self-signed
+// certificate on operation 1 whose author is its own subject, which is a
+// property of these bytes and not of the workspace's emptiness (see
+// authorizeGenesis). That is why this can go through tx.emitAny — the same
+// signing, logging and reducing path a note update takes — rather than writing
+// a membership row behind the pipeline's back.
+//
+// Three zeroes, each deliberate and each learned on the upgrade path
+// (0002_identity.sql says the same three things about the row it synthesizes):
+//
+//   - The certificate's not_before is zero, so the capability covers every
+//     operation this replica will ever author, including any whose HLC sorts
+//     below the grant's own. A window opening at "now" would leave the
+//     workspace's own past unauthorized the moment a clock reading moved
+//     backwards, and would make §9.4's re-evaluation quarantine it.
+//   - not_after is zero, which is no expiry. §9.4's 90-day default is a
+//     capability "renewed automatically while healthy" and nothing renews
+//     anything (DESIGN specifies no renewal mechanism). An expiring owner with
+//     nobody above them to re-grant is a workspace that locks its own owner out
+//     on a timer.
+//   - The grant carries no expiry for the same reason.
+//
+// The difference from the migration's row is the whole point of doing it here:
+// that one is synthesized locally and never replicates, because there is no
+// envelope to replicate. This one is an operation, so a peer that receives it
+// arrives at the same membership view this replica has.
+func foundWorkspace(ctx context.Context, w *workspaceImpl) error {
+	cert := auth.Cert{
+		Workspace:   oplog.WorkspaceID(w.id),
+		Subject:     auth.SubjectKey(w.replicaID),
+		SubjectUser: auth.UserID(w.userID),
+		Role:        auth.RoleOwner,
+	}
+	if err := cert.Sign(w.signingKey); err != nil {
+		return fmt.Errorf("local: sign the founding capability for workspace %s: %w", w.id.Short(), err)
+	}
+	g := auth.Grant{
+		Subject:     auth.SubjectKey(w.replicaID),
+		SubjectUser: auth.UserID(w.userID),
+		Role:        auth.RoleOwner,
+		IssuerCert:  cert.Marshal(),
+	}
+	if err := w.commit(ctx, func(tx *Tx) error {
+		_, err := tx.emitAny(KindAuthGrant, g.Marshal())
+		return err
+	}); err != nil {
+		return fmt.Errorf("local: found workspace %s: %w", w.id.Short(), err)
+	}
+	return nil
 }
 
 func (a *appImpl) openWorkspace(ctx context.Context, id WorkspaceID) (*Workspace, error) {

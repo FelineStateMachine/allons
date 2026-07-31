@@ -446,13 +446,13 @@ is a property of the framework:
 $ allons protocol-check --vocabulary
 framework operation kinds  (frozen at v0.1.0)
 
-  auth.grant           quarantined until v0.2.0
-  auth.revoke          quarantined until v0.2.0
-  auth.retire          quarantined until v0.5.0
-  auth.rotate          quarantined until v0.2.0
-  auth.transfer_owner  quarantined until v0.2.0
-  auth.enroll          quarantined until v0.2.0
-  auth.fork_resolved   quarantined until v0.2.0
+  auth.grant           reduced
+  auth.revoke          reduced
+  auth.retire          reduced
+  auth.rotate          reduced
+  auth.transfer_owner  reduced
+  auth.enroll          reduced
+  auth.fork_resolved   reduced
   epoch.cut            quarantined until v0.5.0
   data.purge           quarantined until v0.5.0
   policy.limits        quarantined until v0.2.0
@@ -465,10 +465,17 @@ kind length limit          128 bytes
 ```
 
 **Read the right-hand column carefully, because it is the whole point of the
-0.1.0 milestone.** Ten kinds are frozen and none of them is implemented. A
-frozen-but-unimplemented kind is not a stub: it is advertised, verified, stored,
-and forwarded, and it *quarantines* rather than reducing. The mesh carries it;
-nothing applies it.
+freeze.** Ten kinds were frozen at v0.1.0 and *none* of them was implemented
+then; the seven `auth.*` kinds gained reducers at v0.2.0 and the remaining three
+have not. A frozen-but-unimplemented kind is not a stub: it is advertised,
+verified, stored, and forwarded, and it *quarantines* rather than reducing. The
+mesh carries it; nothing applies it.
+
+That column moves one kind at a time, and it is the only honest way to answer
+"does your build do this yet". A v0.1.0 replica and a v0.2.0 replica disagree
+about `auth.grant` — the older one quarantines and forwards what the newer one
+applies — and both are correct for their build. The status is per-replica, not a
+property of the network.
 
 The reason is `data.purge`. A purge kind introduced at v0.5.0 would be an
 unknown kind to every build already in the field, so a purge issued into a

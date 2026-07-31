@@ -183,12 +183,28 @@ func TestGenesisGrantRejectedWhenAuthorIsNotSubject(t *testing.T) {
 	// root of a chain confers on itself or it is not a root.
 	h, payload := grantOp(t, alice, testCert(t, priv, alice, RoleOwner, 0, 0), bob, RoleOwner, 1, 100)
 
+	// Not admitted is the property. The *disposition* is quarantine rather than
+	// forbid, and that is deliberate.
+	//
+	// This operation is not a founding grant — founding names its own author —
+	// so it is an ordinary grant from an author who currently holds no
+	// capability, and decision 1's rule is that a failure depending on the
+	// membership view quarantines while one depending on the operation's own
+	// bytes forbids. Alice holding nothing is a fact about the view.
+	//
+	// It is also not academic. A later grant to Alice carrying a `not_before`
+	// at or below 100 authorizes this operation retroactively — the same
+	// mechanism the v0.1.0 upgrade path depends on — so forbidding it would
+	// permanently refuse something that can still become legitimate, and would
+	// leave a permanent gap in Alice's `contiguous_seq` for the drain to never
+	// fill.
 	d := Authorize(nil, h, payload, NewSnapshot(0))
-	if d.Disposition != Forbid {
-		t.Fatalf("got %s, want forbid", d)
+	if d.Disposition == Admit {
+		t.Fatalf("got %s: a self-signed grant naming somebody other than its author "+
+			"founded a workspace", d)
 	}
-	if !strings.Contains(d.Reason, "its own author") {
-		t.Fatalf("reason %q does not name the rule", d.Reason)
+	if _, founded := NewSnapshot(0).Genesis(); founded {
+		t.Fatal("the workspace reports a founder after a grant that was not admitted")
 	}
 }
 

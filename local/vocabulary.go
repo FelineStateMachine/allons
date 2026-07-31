@@ -222,7 +222,7 @@ func FrameworkVocabulary() []KindStatus {
 	milestones := map[string]string{
 		KindAuthGrant:         "v0.2.0",
 		KindAuthRevoke:        "v0.2.0",
-		KindAuthRetire:        "v0.5.0",
+		KindAuthRetire:        "v0.2.0",
 		KindAuthRotate:        "v0.2.0",
 		KindAuthTransferOwner: "v0.2.0",
 		KindAuthEnroll:        "v0.2.0",
@@ -231,9 +231,26 @@ func FrameworkVocabulary() []KindStatus {
 		KindDataPurge:         "v0.5.0",
 		KindPolicyLimits:      "v0.2.0",
 	}
+	// The seven auth.* kinds gained reducers at v0.2.0 (local/auth_reduce.go).
+	// Implemented means precisely "a reducer for it exists" — it is not a claim
+	// that the surrounding mechanism is finished, which is why auth.retire is
+	// here while §12.2's use of it waits for compaction at v0.5.0. A kind whose
+	// reducer exists must not be advertised as quarantined: protocol-check would
+	// tell an operator their peer is holding operations this build actually
+	// applies. TestVocabularyStatusMatchesBehaviour checks the flag against what
+	// the apply path really does, so this map cannot drift from the truth.
+	implemented := map[string]bool{
+		KindAuthGrant: true, KindAuthRevoke: true, KindAuthRetire: true,
+		KindAuthRotate: true, KindAuthTransferOwner: true,
+		KindAuthEnroll: true, KindAuthForkResolved: true,
+	}
 	out := make([]KindStatus, 0, len(FrameworkKinds))
 	for _, k := range FrameworkKinds {
-		out = append(out, KindStatus{Kind: k, Milestone: milestones[k]})
+		out = append(out, KindStatus{
+			Kind:        k,
+			Implemented: implemented[k],
+			Milestone:   milestones[k],
+		})
 	}
 	return out
 }

@@ -159,7 +159,7 @@ func TestScopeDecidesWhichReplicaQueues(t *testing.T) {
 	}
 
 	// The authoring replica: a local commit.
-	commitInc(t, authoring, 3)
+	mine := commitInc(t, authoring, 3)
 
 	// The receiving replica: the same work, authored elsewhere.
 	author := newSyntheticReplica(t)
@@ -168,8 +168,12 @@ func TestScopeDecidesWhichReplicaQueues(t *testing.T) {
 		t.Fatalf("apply = %v, %v; want Applied", got, err)
 	}
 
-	local := queuedNames(outboxRows(t, authoring))
-	remote := queuedNames(outboxRows(t, receiving))
+	// Filtered to the one operation each side is about. Both workspaces also
+	// hold membership operations — a founding grant, and the grant that admitted
+	// the peer (DESIGN.md §9.3) — and those are local commits that queue effects
+	// of their own, which says nothing about scope.
+	local := queuedNames(forOp(outboxRows(t, authoring), mine))
+	remote := queuedNames(forOp(outboxRows(t, receiving), OpID(env.OpID)))
 
 	if len(local) != 2 || !local["test.local"] || !local["test.any"] {
 		t.Errorf("authoring replica queued %v, want both effects", local)
@@ -178,6 +182,18 @@ func TestScopeDecidesWhichReplicaQueues(t *testing.T) {
 		t.Errorf("receiving replica queued %v, want only the OnAnyApply effect — "+
 			"an OnLocalCommit effect that fires on every replica sends the same email once per device", remote)
 	}
+}
+
+// forOp keeps the outbox rows one operation queued. The default idem_key is
+// op_id ‖ effect name, so the operation is its prefix.
+func forOp(rows []outboxRow, id OpID) []outboxRow {
+	var out []outboxRow
+	for _, r := range rows {
+		if len(r.IdemKey) >= len(id) && string(r.IdemKey[:len(id)]) == string(id[:]) {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 func queuedNames(rows []outboxRow) map[string]bool {
@@ -205,9 +221,10 @@ func TestDuplicateDeliveryQueuesTheEffectOnce(t *testing.T) {
 		t.Fatalf("second apply = %v, want AlreadyApplied", got)
 	}
 
-	rows := outboxRows(t, ws)
+	rows := forOp(outboxRows(t, ws), OpID(env.OpID))
 	if len(rows) != 1 {
-		t.Fatalf("outbox holds %d rows, want 1 — the same operation queued its effect twice", len(rows))
+		t.Fatalf("outbox holds %d rows for this operation, want 1 — "+
+			"the same operation queued its effect twice", len(rows))
 	}
 	want := defaultIdemKey(OpID(env.OpID), "test.any")
 	if string(rows[0].IdemKey) != string(want) {
@@ -762,7 +779,7 @@ func TestOnLocalCommitEffectSurvivesKillNine(t *testing.T) {
 	}
 	var applied int
 	if err := ws.Read().QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM ops WHERE applied = 1`).Scan(&applied); err != nil {
+		`SELECT COUNT(*) FROM ops WHERE applied = 1 AND kind = 'test.inc'`).Scan(&applied); err != nil {
 		t.Fatal(err)
 	}
 	if applied != 1 {
