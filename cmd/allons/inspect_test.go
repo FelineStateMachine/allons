@@ -361,14 +361,21 @@ func TestInspectorVerbUsageErrors(t *testing.T) {
 	}
 }
 
-// The two subcommands DESIGN.md §17 documents and this milestone does not
-// implement refuse with the milestone that brings them, exactly as the top-level
-// stubs do. A silent "unknown subcommand" for something the design document
-// describes sends the developer looking for a typo they did not make.
+// The subcommands DESIGN.md §17 documents and this milestone does not implement
+// refuse with the milestone that brings them, exactly as the top-level stubs do.
+// A silent "unknown subcommand" for something the design document describes
+// sends the developer looking for a typo they did not make.
+//
+// `invites` left this list at v0.2.0: its stub said "roles and invitations at
+// v0.2.0", which stopped being true the moment §9 landed, and a refusal naming a
+// milestone that has shipped reads as a broken command rather than an
+// unfinished one. It is implemented and tested by
+// TestInspectInvitesNeedsARunningReplica and by the panel tests in
+// local/inspector.
 func TestInspectSubcommandsThatAreNotHereYet(t *testing.T) {
 	t.Parallel()
 	proj := generatedProject(t)
-	for sub, arrives := range map[string]string{"invites": "v0.2.0", "bundle": "v0.6.0"} {
+	for sub, arrives := range map[string]string{"bundle": "v0.6.0"} {
 		res := cli(t, proj, "inspect", sub)
 		if res.Code != exitUsage {
 			t.Errorf("inspect %s exited %d, want %d", sub, res.Code, exitUsage)

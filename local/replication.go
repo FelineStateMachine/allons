@@ -435,10 +435,9 @@ func diagPeer(p sync.PeerStatus, ours oplog.ReplicaID, ourHead uint64) diag.Peer
 		Replica: diag.ShortID(p.Replica[:]),
 		State:   diagPeerState(p.State),
 		// Detail is prose and Reason is a code (§14.2). The engine's reason is
-		// prose — a dial error, a refusal's explanation — so it lands in Detail,
-		// and Reason is left empty rather than invented: a code the engine did not
-		// produce would be a machine-readable claim nobody made.
+		// prose — a dial error, a refusal's explanation — so it lands in Detail.
 		Detail:  p.Reason,
+		Reason:  diagPeerReason(p.State),
 		Path:    diagPathKind(p.Path.Kind),
 		RTT:     p.Path.RTT,
 		LastAck: p.LastAck,
@@ -453,6 +452,43 @@ func diagPeer(p sync.PeerStatus, ours oplog.ReplicaID, ourHead uint64) diag.Peer
 		out.Behind = ourHead - out.AckedSeq
 	}
 	return out
+}
+
+// diagPeerReason fills §14.2's machine-readable cause for the one peer state
+// that carries an unambiguous one, and leaves it empty everywhere else.
+//
+// The rule this follows is the one the field's own documentation states: the
+// code must be a claim the engine actually made, in the vocabulary it made it
+// in. `PeerEjected` qualifies. Every path that reaches it in local/sync goes
+// through the strike ledger's admit gate — the dial gate, the accept gate, and
+// session.strike — and the engine's own log line for that condition already
+// carries `reason_code=quota_exceeded` (local/sync/engine.go). Repeating it on
+// the status is not inventing a code, it is putting the code the engine produced
+// where §14.2 says it belongs, so that a panel and a grep say the same thing.
+//
+// # What is deliberately still empty, and what it would take
+//
+// A *handshake refusal* — the peer holds no capability (`unauthorized`), or the
+// schema hashes disagree (`schema_hash_mismatch`) — is the case this most wants
+// to fill, and it cannot be filled from here. local/sync knows the answer: it
+// maps the transport close code onto exactly those two in `refusalCode`, and
+// writes it to the log. But `sync.PeerStatus` carries only prose, so by the time
+// a refusal reaches this function the code has been discarded, and recovering it
+// by matching on the prose would be a machine-readable claim derived from a
+// sentence somebody may reword. The change that fixes it is one field on
+// `sync.PeerStatus` (the close code, or the reason code refusalCode already
+// computes) and one line in `peer.status`; local/sync belongs to another unit, so
+// it is reported rather than made.
+//
+// Until then the durable half is not lost: DESIGN.md §8.4's strike ledger stores
+// `last_reason` as one of §14.2's codes, and the inspector's peers panel reads it
+// (local/inspector/identity.go, RefusalRow) — which is also the only form that
+// survives the restart that ends the session.
+func diagPeerReason(s sync.PeerState) diag.ReasonCode {
+	if s == sync.PeerEjected {
+		return diag.ReasonQuotaExceeded
+	}
+	return ""
 }
 
 func diagPeerState(s sync.PeerState) diag.PeerState {

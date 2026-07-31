@@ -134,9 +134,7 @@ func cmdInspect(e *env, args []string) int {
 	}
 
 	switch sub {
-	case "", "ops", "quarantine":
-	case "invites":
-		return notImplemented(u, "inspect invites", "roles and invitations at v0.2.0")
+	case "", "ops", "quarantine", "invites":
 	case "bundle":
 		// §14.4's zip is a different surface from the panels: it needs the
 		// integrity check, the conflict records, and log rotation, which land
@@ -179,6 +177,8 @@ func cmdInspect(e *env, args []string) int {
 		return reportOps(u, rep, snap, c.target.workspace, from)
 	case "quarantine":
 		return reportQuarantine(u, rep, snap, c.target.workspace)
+	case "invites":
+		return reportInvites(u, rep, snap, c.target.workspace)
 	default:
 		return reportSnapshot(u, rep, snap)
 	}
@@ -713,16 +713,18 @@ func pendingLine(w inspector.WorkspacePanels) string {
 // conflictsLine reports unresolved conflict records, and where the number came
 // from.
 //
-// `diag.WorkspaceStatus` is not fed from the log yet, so Conflicts is a
-// placeholder that always reads zero (docs/deferred.md). A bare "0" would be a
-// number meaning "nobody computed this" rendered as "there are none", and those
-// two send a developer to different places — which is the one thing the panels
-// refuse to do, and this relays them rather than improving on them.
+// The rest of `diag.WorkspaceStatus` is now derived from the log by the panels;
+// Conflicts is not, and the reason is on the panel's own Unfed list: the schema
+// has no conflict-record table at all, so a zero here is the absence of a
+// mechanism rather than a count. A bare "0" would be a number meaning "nobody
+// computed this" rendered as "there are none", and those two send a developer to
+// different places — which is the one thing the panels refuse to do, and this
+// relays them rather than improving on them.
 func conflictsLine(w inspector.WorkspacePanels) string {
 	if w.Status.Conflicts > 0 {
 		return strconv.Itoa(w.Status.Conflicts)
 	}
-	return "0 reported — the status model is not fed from the log yet, so this is not a measurement"
+	return "0 reported — no conflict-record table exists in the schema, so this is not a measurement"
 }
 
 func quarantineLine(q inspector.QuarantinePanel) string {
@@ -869,6 +871,163 @@ func reportQuarantine(u *ui, rep *replica, snap inspector.Snapshot, workspace st
 		fmt.Fprint(u.out, renderKV(rows))
 	}
 	return exitOK
+}
+
+// ── allons inspect invites ──────────────────────────────────────────────────
+
+// reportInvites lists this replica's invitations, who holds a capability, and —
+// the part that would be dishonest to omit — what an invitation at v0.2.0 cannot
+// do (DESIGN.md §9.5, §3.1).
+//
+// It replaced a stub that said "roles and invitations at v0.2.0". That message
+// was true when it was written and became false the moment §9 landed, which is
+// the worst state a refusal can be in: it names a milestone that has shipped, so
+// a reader concludes the command is broken rather than that they are.
+//
+// The caveats are printed rather than left to documentation, and they are the
+// panel's own strings rather than a second copy written here. Three of them
+// matter enough to be on the screen where somebody is about to paste a link into
+// a chat window:
+//
+//   - `invites` does not replicate, so this list is what *this* device holds and
+//     a third peer cannot verify an enrollment against an invitation it never
+//     saw. §9.5's "any peer can verify" is not yet true.
+//   - An invitation confers a capability and does not hand over the workspace.
+//     `App.JoinWorkspace` does not exist, so only a device that already holds
+//     this log can redeem one.
+//   - `uses` is what this replica observed. The cap is advisory by §9.5's own
+//     words, and two devices redeeming a single-use link across a partition is
+//     not prevented — see localtest's fault-matrix row for what that costs.
+//
+// Members are printed alongside because an invitation and the membership it
+// produces are one question: "who is in, and who is on their way in".
+func reportInvites(u *ui, rep *replica, snap inspector.Snapshot, workspace string) int {
+	w, err := pickWorkspace(snap, workspace)
+	if err != nil {
+		return failReplica(u, err)
+	}
+	inv, mem := w.Invites, w.Members
+
+	if u.asJSON {
+		fields := map[string]any{
+			"url": rep.url(inspectorRoute), "workspace": w.ID,
+			"invites": inv, "members": mem, "governance": w.Governance, "exit": exitOK,
+		}
+		if rep.name != "" {
+			fields["replica"] = rep.name
+		}
+		u.emit("invites", fields)
+		return exitOK
+	}
+
+	u.note("invites", nil, "invites", "workspace "+or(w.Name, ids(u, w.ID)),
+		fmt.Sprintf("%d of %s redeemable", inv.Live, plural(inv.Total, "invitation")))
+	if inv.Err != "" {
+		fmt.Fprintln(u.err, "error: "+inv.Err)
+		return exitFailed
+	}
+	if len(inv.Rows) == 0 {
+		fmt.Fprint(u.out, renderKV([]kv{{"none", or(inv.Note, "this device holds no invitation")}}))
+	}
+	for _, r := range inv.Rows {
+		state := "live"
+		switch {
+		case r.Revoked:
+			state = "revoked"
+		case r.Expired:
+			state = "expired"
+		case r.Spent:
+			state = "spent"
+		}
+		u.note("invite", nil, ids(u, r.ID), r.Role, state)
+		rows := []kv{
+			{"uses", inviteUses(r)},
+			{"expires", "hlc " + strconv.FormatUint(r.NotAfter, 10)},
+			{"issued by", ids(u, r.IssuedBy) + " at hlc " + strconv.FormatUint(r.IssuedHLC, 10)},
+		}
+		if r.Label != "" {
+			rows = append(rows, kv{"label", r.Label})
+		}
+		if len(r.Redeemers) > 0 {
+			who := make([]string, 0, len(r.Redeemers))
+			for _, d := range r.Redeemers {
+				who = append(who, ids(u, d))
+			}
+			rows = append(rows, kv{"redeemed by", strings.Join(who, ", ")})
+		}
+		if r.Note != "" {
+			rows = append(rows, kv{"note", r.Note})
+		}
+		fmt.Fprint(u.out, renderKV(rows))
+	}
+
+	u.note("members", nil, "members",
+		fmt.Sprintf("%s across %s", plural(mem.Total, "device"), plural(mem.Users, "user")))
+	if mem.Err != "" {
+		fmt.Fprintln(u.err, "error: "+mem.Err)
+	}
+	if len(mem.Rows) == 0 && mem.Note != "" {
+		fmt.Fprint(u.out, renderKV([]kv{{"none", mem.Note}}))
+	}
+	for _, r := range mem.Rows {
+		who := ids(u, r.Replica)
+		if r.Ours {
+			who += " (this device)"
+		}
+		rows := []kv{{"role", r.Role}, {"granted by", ids(u, r.GrantedBy)}, {"window", memberWindow(r)}}
+		if r.Invite != "" {
+			rows = append(rows, kv{"via invite", ids(u, r.Invite)})
+		}
+		if r.Note != "" {
+			rows = append(rows, kv{"note", r.Note})
+		}
+		u.note("member", nil, who, r.Role)
+		fmt.Fprint(u.out, renderKV(rows))
+	}
+	for _, r := range mem.Revoked {
+		u.note("revoked", nil, ids(u, r.Key), "from hlc "+strconv.FormatUint(r.Effective, 10))
+		rows := []kv{{"revoked by", ids(u, r.RevokedBy)}}
+		if r.Reason != "" {
+			rows = append(rows, kv{"reason", r.Reason})
+		}
+		if r.Retroactive {
+			rows = append(rows, kv{"retroactive",
+				"it reaches back before the operation that ordered it, so §9.4's " +
+					"re-evaluation pass un-applied what this key wrote in between"})
+		}
+		fmt.Fprint(u.out, renderKV(rows))
+	}
+
+	if g := w.Governance; g.Forked {
+		u.note("governance", nil, "ownership fork", fmt.Sprintf("%d claimants", len(g.Claimants)))
+		fmt.Fprint(u.out, renderKV([]kv{{"why", g.Note}}))
+	}
+	for _, c := range inv.Caveats {
+		fmt.Fprintln(u.err, "note"+sep+c)
+	}
+	return exitOK
+}
+
+// inviteUses renders §9.5's advisory cap and this replica's observation of it.
+func inviteUses(r inspector.InviteRow) string {
+	if r.MaxUses == 0 {
+		return strconv.Itoa(r.Uses) + " observed here, unbounded"
+	}
+	return fmt.Sprintf("%d of %d observed here (advisory: a concurrent overuse across a "+
+		"partition is not prevented)", r.Uses, r.MaxUses)
+}
+
+// memberWindow renders §9.3 rule 5's half-open window, and says what "expired"
+// was measured against — the log's newest reading, never a wall clock.
+func memberWindow(r inspector.MemberRow) string {
+	if !r.Expiring {
+		return "[" + strconv.FormatUint(r.NotBefore, 10) + ", no expiry)"
+	}
+	s := fmt.Sprintf("[%d, %d)", r.NotBefore, r.NotAfter)
+	if r.Expired {
+		s += " — closed, as of the newest operation this replica holds"
+	}
+	return s
 }
 
 // ── shared rendering ────────────────────────────────────────────────────────

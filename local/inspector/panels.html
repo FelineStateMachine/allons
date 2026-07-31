@@ -63,6 +63,8 @@
   {{if $page.Shows "queues"}}{{template "panel-queues" .}}{{end}}
   {{if $page.Shows "peers"}}{{template "panel-peers" .}}{{end}}
   {{if $page.Shows "quarantine"}}{{template "panel-quarantine" .}}{{end}}
+  {{if $page.Shows "members"}}{{template "panel-members" .}}{{end}}
+  {{if $page.Shows "invites"}}{{template "panel-invites" .}}{{end}}
 {{end}}
 
 {{if .Shows "correlation"}}{{template "panel-correlation" .}}{{end}}
@@ -253,6 +255,24 @@
 {{else}}<p class="empty">No sync session exists in this process.</p>{{end}}
 <p>{{if .Peers.Synced}}<span class="ok">fully synchronized</span>{{else}}<span class="note">not fully synchronized</span>{{end}}
   — {{.Peers.Note}}</p>
+<p>waiting to send: {{plural .Peers.PendingOps "operation"}} of ours that the least advanced
+  known peer has not acknowledged.{{with .Peers.PendingNote}} <span class="note">{{.}}</span>{{end}}</p>
+{{if .Peers.Refusals}}
+<h3>why a peer was refused (§8.4's durable ledger)</h3>
+<table>
+  <tr><th>endpoint</th><th>reason_code</th><th class="n">strikes</th><th>blocked</th><th>seen as</th><th>last strike</th></tr>
+  {{range .Peers.Refusals}}
+  <tr><td>{{short .Endpoint}}</td>
+      <td>{{if .Reason}}<code>{{.Reason}}</code>{{if not .Known}} <span class="note">(not one of §14.2's codes)</span>{{end}}{{else}}<span class="muted">none recorded</span>{{end}}</td>
+      <td class="n">{{.Strikes}}</td>
+      <td>{{if .Blocked}}<span class="bad">yes — needs a person</span>{{else}}no{{end}}</td>
+      <td>{{range .Replicas}}{{short .}} {{else}}<span class="muted">no replica seen at this endpoint</span>{{end}}</td>
+      <td>{{if .LastAt.IsZero}}<span class="muted">—</span>{{else}}{{.LastAt.Format "15:04:05"}}{{end}}</td></tr>
+  {{with .Explain}}<tr><td></td><td colspan="5" class="why">{{.}}</td></tr>{{end}}
+  {{end}}
+</table>
+{{end}}
+{{with .Peers.RefusalNote}}<p class="note">{{.}}</p>{{end}}
 {{if .Peers.Held}}
 <h3>what we hold, per replica</h3>
 <table>
@@ -302,6 +322,99 @@
   {{if .Samples}}· e.g. {{range .Samples}}<code>{{.Short}}</code> from {{short .Replica}} seq {{.Seq}}; {{end}}{{end}}</span></p>
 {{end}}
 {{else}}<p class="empty">{{.Quarantine.Note}}</p>{{end}}
+{{end}}
+
+{{/*
+  Members (DESIGN.md §9.2, §14.5). `members` is a snapshot of the present, so
+  every row carries its provenance: a role with no answer to "who said so, and
+  until when" cannot be checked by the person reading it.
+*/}}
+{{define "panel-members"}}
+<h3>members</h3>
+{{with .Members.Err}}<p class="bad">{{.}}</p>{{end}}
+{{if .Members.Rows}}
+<p>{{plural .Members.Total "device"}} across {{plural .Members.Users "user"}} — §9.1 keeps the
+  human and the device apart, so one person may hold several rows.</p>
+<table>
+  <tr><th>replica</th><th>role</th><th>user</th><th>via</th><th>granted by</th><th>window</th><th></th></tr>
+  {{range .Members.Rows}}
+  <tr><td>{{short .Replica}}{{if .Ours}} <span class="ok">ours</span>{{end}}</td>
+      <td>{{.Role}}</td>
+      <td>{{short .User}}</td>
+      <td>{{or .Via "—"}}{{with .Invite}}<br><span class="muted">invite {{short .}}</span>{{end}}</td>
+      <td>{{short .GrantedBy}}{{if .SelfSigned}} <span class="note">self-signed</span>{{end}}</td>
+      <td>{{if .Expiring}}[{{hlc .NotBefore}}, {{hlc .NotAfter}}){{if .Expired}} <span class="bad">expired</span>{{end}}{{else}}<span class="muted">no expiry</span>{{end}}</td>
+      <td class="why">{{.Note}}</td></tr>
+  {{end}}
+</table>
+{{else}}<p class="empty">{{or .Members.Note "no member rows"}}</p>{{end}}
+{{if .Members.Revoked}}
+<h3>revoked keys</h3>
+<table>
+  <tr><th>key</th><th>effective from</th><th>revoked by</th><th>reason</th><th></th></tr>
+  {{range .Members.Revoked}}
+  <tr><td>{{short .Key}}{{if .WasInvite}} <span class="muted">(an invitation)</span>{{end}}</td>
+      <td>{{hlc .Effective}}</td>
+      <td>{{short .RevokedBy}}</td>
+      <td>{{or .Reason "—"}}</td>
+      <td>{{if .Retroactive}}<span class="note">retroactive: it reaches back before the operation
+        that ordered it, so §9.4's re-evaluation pass un-applied what the subject wrote in
+        between</span>{{else}}<span class="muted">from the moment it was authored — nothing
+        the subject wrote before it is affected</span>{{end}}</td></tr>
+  {{end}}
+</table>
+<p class="note">Workspace.RevokeDevice takes no HLC, so at v0.2.0 every revocation this
+  application can issue is effective from its own transaction. §9.4's stolen laptop — an
+  effective_hlc in the past — is reachable only by an operation authored elsewhere.</p>
+{{end}}
+{{template "governance" .}}
+{{end}}
+
+{{define "governance"}}
+<h3>governance <span class="muted">— the ownership chain (§9.3 rule 3, §9.6)</span></h3>
+{{with .Governance.Err}}<p class="bad">{{.}}</p>{{end}}
+<p>founder: {{if .Governance.Founder}}{{short .Governance.Founder}}{{else}}<span class="bad">none visible</span>{{end}}
+  {{if .Governance.Forked}}· <span class="bad">forked</span>{{end}}</p>
+{{if .Governance.Transfers}}
+<table>
+  <tr><th>from</th><th>to</th><th>hlc</th><th>op</th><th></th></tr>
+  {{range .Governance.Transfers}}
+  <tr><td>{{short .From}}</td><td>{{short .To}}</td><td>{{hlc .HLC}}</td><td><code>{{short .Op}}</code></td>
+      <td>{{if .Branching}}<span class="bad">a branch point: this owner signed more than one transfer</span>{{end}}</td></tr>
+  {{end}}
+</table>
+{{end}}
+{{if .Governance.Claimants}}
+<p class="bad">branches end at: {{range .Governance.Claimants}}{{short .}} {{end}}</p>
+{{end}}
+{{with .Governance.Note}}<p class="why">{{.}}</p>{{end}}
+{{end}}
+
+{{/*
+  Invitations (DESIGN.md §9.5). No secret is renderable here: the table has no
+  column for an invitation's private half, so a screenshot of this panel hands
+  out nothing.
+*/}}
+{{define "panel-invites"}}
+<h3>invitations</h3>
+{{with .Invites.Err}}<p class="bad">{{.}}</p>{{end}}
+{{if .Invites.Rows}}
+<p>{{plural .Invites.Total "invitation"}} held here, {{.Invites.Live}} still redeemable.</p>
+<table>
+  <tr><th>id</th><th>role</th><th>label</th><th class="n">uses</th><th>expires</th><th>state</th><th>redeemed by</th></tr>
+  {{range .Invites.Rows}}
+  <tr><td><code>{{short .ID}}</code></td>
+      <td>{{.Role}}</td>
+      <td>{{or .Label "—"}}</td>
+      <td class="n">{{.Uses}}{{if .MaxUses}} of {{.MaxUses}}{{else}} <span class="muted">of ∞</span>{{end}}</td>
+      <td>{{hlc .NotAfter}}</td>
+      <td>{{if .Revoked}}<span class="bad">revoked</span>{{else if .Expired}}<span class="note">expired</span>{{else if .Spent}}<span class="note">spent</span>{{else}}<span class="ok">live</span>{{end}}</td>
+      <td>{{range .Redeemers}}{{short .}} {{else}}<span class="muted">nobody yet</span>{{end}}</td></tr>
+  {{with .Note}}<tr><td></td><td colspan="6" class="why">{{.}}</td></tr>{{end}}
+  {{end}}
+</table>
+{{else}}<p class="empty">{{or .Invites.Note "no invitation"}}</p>{{end}}
+{{range .Invites.Caveats}}<p class="note">{{.}}</p>{{end}}
 {{end}}
 
 {{/*

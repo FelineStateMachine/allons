@@ -65,7 +65,15 @@ type WorkspacePanels struct {
 	Queues      QueuesPanel       `json:"queues"`
 	Peers       PeersPanel        `json:"peers"`
 	Quarantine  QuarantinePanel   `json:"quarantine"`
-	Err         string            `json:"error,omitempty"`
+	Members     MembersPanel      `json:"members"`
+	Invites     InvitesPanel      `json:"invites"`
+	Governance  GovernancePanel   `json:"governance"`
+	// Unfed names the WorkspaceStatus fields this build still cannot compute,
+	// with the reason for each. It exists so that a zero in the status is never
+	// read as a measurement — the distinction the whole package is arranged
+	// around — and it is empty when everything is fed.
+	Unfed []string `json:"unfed,omitempty"`
+	Err   string   `json:"error,omitempty"`
 }
 
 // Collect assembles the whole inspector from a Source. It returns an error only
@@ -157,18 +165,75 @@ func collectWorkspace(ctx context.Context, t Workspace, proc Process, rec Record
 	w.Queues = queuesPanel(ctx, t, rec, opts.recent())
 	w.Peers = peersPanel(ctx, t)
 	w.Quarantine = quarantinePanel(ctx, t, proc)
+	w.Members = membersPanel(ctx, t, log.MaxHLC)
+	w.Invites = invitesPanel(ctx, t, log.MaxHLC)
+	w.Governance = governancePanel(ctx, t)
 
-	// §14.1 keeps Quarantined distinct from Active precisely because the user
-	// needs to know the data is present but not visible. If the workspace reports
-	// Active while operations sit unapplied, the status model and the log
-	// disagree, and the log is the one that cannot be wrong.
-	if w.Quarantine.Total > 0 && w.Status.State == diag.Active {
-		w.StateNote = "the workspace reports state=active while " +
-			strconv.Itoa(w.Quarantine.Total) + " operations are stored unapplied — " +
-			"§14.1 keeps quarantined distinct from active, so this status is not " +
-			"being fed from the log yet"
-	}
+	feedStatus(&w)
 	return w
+}
+
+// feedStatus fills the parts of diag.WorkspaceStatus the Source does not, from
+// the log this collection already read.
+//
+// # Why the inspector does this at all
+//
+// It should not have to. `Workspace.Status()` is what an application, the HTTP
+// status route, and a diagnostics bundle all call, and the right place for these
+// numbers is there — local/workspace_impl.go's status(), which fills the
+// replication half and leaves State, QuarantinedOps, Conflicts, Epoch and
+// Local.PendingOps at their zero values. Deriving them here means every *other*
+// caller of Status still sees zeroes.
+//
+// It is done here anyway, and it is not a workaround for its own sake: the
+// inspector is the surface where a zero that means "nobody computed this" is
+// most damaging, because it is the surface people reach for when they already
+// distrust their state. [diag.DeriveState] is a pure function precisely so that
+// the eventual one-line change in workspace_impl.go reaches the same verdict
+// from the same facts rather than becoming a second implementation.
+//
+// # What it refuses to fill
+//
+// `Conflicts` and `Epoch` are left alone and named in Unfed. There is no
+// conflict table in the schema at all (0001_framework.sql), so a zero there is
+// the absence of a mechanism and not the absence of conflicts; and `Epoch` is a
+// uint64 while `epochs.epoch_id` is a 32-byte blob, so there is no number to put
+// in it without inventing one. Guessing either would be exactly the failure this
+// package exists to prevent.
+func feedStatus(w *WorkspacePanels) {
+	reported := w.Status.State
+
+	w.Status.QuarantinedOps = w.Quarantine.Total
+	w.Status.Local.PendingOps = w.Peers.PendingOps
+
+	facts := diag.StateFacts{
+		QuarantinedOps:   w.Quarantine.Total,
+		Degraded:         w.Degraded,
+		GovernanceForked: w.Governance.Forked,
+		ForkClaimants:    w.Governance.Claimants,
+	}
+	state, reason := diag.DeriveState(facts)
+	w.Status.State = state
+	if reason != "" {
+		w.Status.StateReason = reason
+	}
+
+	// The contradiction this panel is best placed to catch, kept rather than
+	// removed: the Source reported one state and the log says another. It is not
+	// a bug report about the Source — the Source cannot currently compute this —
+	// it is the note that says which of the two numbers on the page is derived.
+	if reported != state {
+		w.StateNote = "the workspace reported state=" + reported.String() +
+			" and the log says " + state.String() +
+			" — Workspace.Status does not derive this yet, so the state above is the " +
+			"inspector's own reading of the log (diag.DeriveState)"
+	}
+	w.Unfed = []string{
+		"Conflicts: the schema has no conflict-record table, so this is the absence " +
+			"of a mechanism rather than a count of zero (DESIGN.md §7)",
+		"Epoch: WorkspaceStatus.Epoch is a uint64 and epochs.epoch_id is a 32-byte " +
+			"blob, so there is no number to report; the epoch floor is on the reduce panel",
+	}
 }
 
 // ── the operation log, which three panels read ──────────────────────────────
@@ -769,7 +834,27 @@ type PeersPanel struct {
 	// is a claim about known peer heads and Note says so.
 	Synced bool   `json:"synced"`
 	Note   string `json:"note,omitempty"`
-	Err    string `json:"error,omitempty"`
+	// PendingOps is how many of *our* operations the least advanced known peer
+	// has not acknowledged — diag.LocalState.PendingOps, computed here because
+	// this is where both halves of the comparison already are.
+	//
+	// The least advanced, not the average and not the best: §14.1's synchronized
+	// is a claim about every known peer, so "waiting to send" has to be too.
+	// With no peer acks at all it is zero and PendingNote says why, because a
+	// device with nobody to send to has nothing pending in any useful sense and
+	// a number invented for that case would read as a backlog.
+	PendingOps int `json:"pending_ops"`
+	// PendingNote qualifies PendingOps when the number is not a measurement.
+	PendingNote string `json:"pending_note,omitempty"`
+	// Refusals is DESIGN.md §8.4's durable strike ledger: the machine-readable
+	// reason a peer was refused, which is the one place it survives a restart.
+	// It is keyed by endpoint rather than by replica — see RefusalRow — so it is
+	// its own list beside the sessions instead of a column on them.
+	Refusals []RefusalRow `json:"refusals,omitempty"`
+	// RefusalNote explains why a session's reason_code can be empty while a
+	// refusal is sitting in the ledger below it.
+	RefusalNote string `json:"refusal_note,omitempty"`
+	Err         string `json:"error,omitempty"`
 }
 
 // Session is one peer session with its cause already rendered, so a template
@@ -835,7 +920,53 @@ func peersPanel(ctx context.Context, t Workspace) PeersPanel {
 	p.Acks = acks
 
 	p.Synced, p.Note = evaluateSynced(held, acks, len(p.Sessions))
+	p.PendingOps, p.PendingNote = evaluatePending(p.OurHead, acks)
+
+	if refusals, err := refusalRows(ctx, t); err != nil {
+		// The ledger is a separate read and a separate failure: a strike table
+		// that cannot be read must not blank the session list above it.
+		p.RefusalNote = "the peer strike ledger could not be read: " + err.Error()
+	} else {
+		p.Refusals = refusals
+	}
+	if len(p.Refusals) > 0 {
+		p.RefusalNote = "a session's reason_code is filled only where the engine " +
+			"produced one — an ejection under §8.4 does. A handshake refusal carries a " +
+			"transport close code that sync.PeerStatus does not expose, so for those the " +
+			"machine-readable reason is here in the ledger and the session shows the prose"
+	}
 	return p
+}
+
+// evaluatePending answers "how many of my operations have not got out".
+//
+// Against the *least* advanced known peer, for the reason §14.1 gives: "fully
+// synchronized" is a claim about every known peer, so its complement has to be
+// as well. With no acks the answer is not zero-meaning-none, it is unknown, and
+// the note says so rather than the number pretending.
+func evaluatePending(ourHead uint64, acks []AckRow) (int, string) {
+	worst := uint64(0)
+	seen := false
+	for _, a := range acks {
+		if !a.OfOurs {
+			continue
+		}
+		if !seen || a.AckedSeq < worst {
+			worst, seen = a.AckedSeq, true
+		}
+	}
+	if !seen {
+		if ourHead == 0 {
+			return 0, ""
+		}
+		return 0, "no peer has acknowledged any of this replica's " +
+			strconv.FormatUint(ourHead, 10) + " operations, so \"pending\" cannot be " +
+			"measured — this is not a claim that nothing is waiting"
+	}
+	if ourHead <= worst {
+		return 0, ""
+	}
+	return int(ourHead - worst), ""
 }
 
 func readHeld(ctx context.Context, t Workspace) ([]HeldRow, error) {

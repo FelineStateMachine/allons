@@ -52,7 +52,7 @@ import (
 
 // documented is every file these tests hold to their word. The README is in the
 // list because it is the first thing anyone reads and the easiest to forget.
-var documented = []string{"tutorial.md", "daily.md", "../README.md"}
+var documented = []string{"tutorial.md", "daily.md", "cookbook-identity.md", "../README.md"}
 
 // repoRoot is the parent of this directory. `go test` runs with the package
 // directory as the working directory, which is the only reason this is a

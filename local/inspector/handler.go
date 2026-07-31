@@ -61,7 +61,8 @@ type handler struct {
 
 // panels is every panel name, in the order §14.5's table lists them. The order
 // is the reading order of the six questions, not alphabetical.
-var panels = []string{"last-command", "reduce", "queues", "peers", "quarantine", "correlation", "vocabulary"}
+var panels = []string{"last-command", "reduce", "queues", "peers", "quarantine",
+	"members", "invites", "correlation", "vocabulary"}
 
 func (h *handler) index(w http.ResponseWriter, r *http.Request) {
 	snap := Collect(r.Context(), h.src, h.opts)
