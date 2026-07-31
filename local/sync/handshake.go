@@ -6,6 +6,8 @@ import (
 	"crypto/rand"
 	"fmt"
 
+	"github.com/FelineStateMachine/allons/local/auth"
+	"github.com/FelineStateMachine/allons/local/oplog"
 	"github.com/FelineStateMachine/allons/local/transport"
 	"github.com/FelineStateMachine/allons/local/wire"
 	"lukechampine.com/blake3"
@@ -169,56 +171,76 @@ type localHello struct {
 }
 
 // negotiate evaluates a peer's HELLO. It returns the settled parameters, or a
-// rejecting HelloAck naming the reason.
+// rejecting HelloAck naming the reason, and the strike the refusal earns — which
+// for most refusals is none.
 //
 // The order of the checks is the specification, not an implementation detail:
 // identity before version, because telling a peer to upgrade when we have not
 // established it is a member leaks which workspaces this device holds.
-func negotiate(local localHello, remote *wire.Hello) (negotiation, *wire.HelloAck) {
-	reject := func(code uint32, format string, args ...any) (negotiation, *wire.HelloAck) {
+//
+// The third return value exists because the close code no longer determines the
+// strike and must not. [transport.CloseNotAMember] now covers four different
+// facts — a HELLO for another workspace, a peer with no capability at all, a
+// capability that does not verify, and a capability for somewhere else — and
+// only two of them are misbehaviour. Deriving the strike from the code, which is
+// what this did before, would have made a device that is merely a version behind
+// earn its way to a *durable* block (DESIGN.md §8.4, and strike.go, where the
+// block now survives a restart).
+func negotiate(local localHello, remote *wire.Hello) (negotiation, *wire.HelloAck, StrikeReason) {
+	reject := func(code uint32, strike StrikeReason, format string, args ...any) (negotiation, *wire.HelloAck, StrikeReason) {
 		return negotiation{}, &wire.HelloAck{
 			Accepted: false,
 			Code:     code,
 			Reason:   fmt.Sprintf(format, args...),
-		}
+		}, strike
 	}
 
+	// A HELLO for another workspace earns *no* strike, and that is a change from
+	// v0.1.0. DESIGN.md §1 gives the App one endpoint for every workspace it
+	// holds, and the demultiplexer in front of this engine chooses which
+	// workspace sees a connection *before* HELLO is read (local/endpoint.go).
+	// So "this HELLO names a workspace I am not" is at least as likely to be a
+	// routing decision this device made as a claim the peer had no business
+	// making, and §8.4's unknown_workspace strike is sound only where "no
+	// workspace on this device holds that id" is knowable — which is the
+	// demultiplexer, not here.
 	if remote.WorkspaceID != [32]byte(local.desc.WorkspaceID) {
-		return reject(transport.CloseNotAMember, "hello is for another workspace")
+		return reject(transport.CloseNotAMember, "",
+			"this connection reached the workspace %s, and the hello names another one",
+			local.desc.WorkspaceID.Short())
 	}
 	// A binding of the wrong length is refused before the signature is checked,
 	// because a 32-byte digest is what the transcript is built from and a short
 	// one would let a peer choose how much of the transcript its commitment
 	// occupies.
 	if len(remote.ChannelBinding) != 32 {
-		return reject(transport.CloseBadProof,
+		return reject(transport.CloseBadProof, StrikeBadSignature,
 			"the hello's channel binding is %d bytes, want 32", len(remote.ChannelBinding))
 	}
 	remoteBind := [32]byte(remote.ChannelBinding)
 	if !verifyProof(remote.ReplicaID, wire.DomainHello, remoteBind, remote.Proof) {
-		return reject(transport.CloseBadProof,
+		return reject(transport.CloseBadProof, StrikeBadSignature,
 			"the hello proof does not cover the binding it published")
 	}
 
-	// LEFT FOR v0.2.0: membership_cert is carried, and its absence is not yet
-	// grounds for refusal. There is no `auth` package until v0.2.0, so nothing
-	// can chain a certificate to an admin or owner, check revocation as of
-	// now, or apply §9.3's conflict rules. Verifying the proof above is the
-	// half that can be done without it — it establishes *which key* is
-	// talking, which is what the membership check will then be applied to.
+	// The capability, DESIGN.md §8.1's `membership_cert`. See checkCapability
+	// for what this half proves and — the part that matters — what it does not.
+	if code, strike, why := checkCapability(local.desc.WorkspaceID, remote.MembershipCert); why != "" {
+		return reject(code, strike, "%s", why)
+	}
 
 	if remote.ProtocolVersion < wire.VersionMin {
-		return reject(transport.CloseUpgradeRequiredRemote,
+		return reject(transport.CloseUpgradeRequiredRemote, "",
 			"the other device speaks protocol %d; this one needs at least %d",
 			remote.ProtocolVersion, wire.VersionMin)
 	}
 	if wire.Version < remote.ProtocolMin {
-		return reject(transport.CloseUpgradeRequiredLocal,
+		return reject(transport.CloseUpgradeRequiredLocal, "",
 			"the other device needs protocol %d; this one speaks %d — update this app",
 			remote.ProtocolMin, wire.Version)
 	}
 	if c := remote.ReplicaClass; c != "" && c != wire.ReplicaClassFull {
-		return reject(transport.CloseUpgradeRequiredLocal,
+		return reject(transport.CloseUpgradeRequiredLocal, "",
 			"the other device is a %q replica, which this version does not support", c)
 	}
 
@@ -232,7 +254,7 @@ func negotiate(local localHello, remote *wire.Hello) (negotiation, *wire.HelloAc
 	}
 	if remote.SchemaVersion == local.desc.SchemaVersion &&
 		len(remote.SchemaHash) == 32 && [32]byte(remote.SchemaHash) != local.desc.SchemaHash {
-		return reject(transport.CloseSchemaHashMismatch,
+		return reject(transport.CloseSchemaHashMismatch, "",
 			"the two devices run the same schema version with different generated code")
 	}
 	n.Degraded = remote.SchemaVersion > local.desc.SchemaVersion
@@ -249,7 +271,88 @@ func negotiate(local localHello, remote *wire.Hello) (negotiation, *wire.HelloAc
 		ProtocolVersion: n.Protocol,
 		MaxFrame:        uint32(n.MaxFrame),
 		Features:        n.Features,
+	}, ""
+}
+
+// checkCapability evaluates the certificate a peer presented in HELLO. It
+// returns the close code, the strike the refusal earns, and the reason — an
+// empty reason meaning the certificate is acceptable.
+//
+// # What this half proves, and what it does not
+//
+// DESIGN.md §9.2 puts the certificate in HELLO so that "a peer that has never
+// heard of us can authorize us without a third party". What can be decided from
+// the bytes alone is: they decode as a certificate; the signature verifies under
+// the very key the certificate names as its issuer; and the workspace it names
+// is this one. That is the whole of the third-party-free half, and it is done
+// here because negotiate is a pure function — no clock, no database, no network
+// — which is what makes every one of these refusals testable without any of
+// them.
+//
+// What it deliberately does **not** prove is that the issuer ever held the
+// authority it exercised. A stranger can self-sign a certificate naming this
+// workspace and get past this check; every operation it then authors is
+// quarantined or forbidden, because authorization happens per operation against
+// the replicated membership at that operation's HLC (local/emit.go, §7.4 step
+// 5). The session-level membership question is asked separately, of the log,
+// through Log.AdmitPeer.
+//
+// # Which clock, and why it is none of them
+//
+// This does not evaluate [auth.Cert.ValidAt], and that omission is the decision
+// rather than an oversight. DESIGN.md §9.3 rule 5 fixes expiry to the *op* HLC —
+// "a capability that expired yesterday still validates ops authored the day
+// before" — and its whole purpose is that two receivers reach the same verdict
+// about the same operation forever. A handshake is not an operation: it has no
+// HLC, it is not replicated, and no two devices ever have to agree about it. So
+// there is no correct HLC to evaluate the window at, and the two candidates are
+// both wrong in ways worth naming. Wall clock contradicts rule 5 outright and
+// makes admission depend on whichever device has the worse clock. This replica's
+// own clock reading would make one device refuse a peer another device admits,
+// for no reason either could explain.
+//
+// The window is therefore left to the two places that can evaluate it against a
+// real instant: the apply path, which uses each operation's own HLC, and
+// `members`, which local/membership.go recomputes from the record set and which
+// Log.AdmitPeer reads. An expired or revoked capability stops a session there —
+// as a consequence of what the log says, never of what a clock says.
+func checkCapability(ws oplog.WorkspaceID, presented []byte) (code uint32, strike StrikeReason, why string) {
+	// Absent, and no strike. A device running v0.1.0 sends nothing here because
+	// nothing existed to send, and a device that has not yet been granted
+	// anything has nothing to send either — the second case is the one an
+	// invitation is about to fix. Striking for either would let a version skew
+	// or a pending invitation earn a durable block (§8.4), which is exactly the
+	// mixed-version failure §10.2 spends itself avoiding. The refusal alone is
+	// enough: it lands on §8.3's semantic backoff, so the peer stops asking
+	// often, and it carries a reason the peers panel can show.
+	if len(presented) == 0 {
+		return transport.CloseNotAMember, "",
+			"the other device presented no capability for this workspace, " +
+				"so this one cannot tell that it is a member"
 	}
+	cert, err := auth.UnmarshalCert(presented)
+	if err != nil {
+		return transport.CloseNotAMember, StrikeMalformedFrame,
+			"the other device's capability could not be decoded: " + err.Error()
+	}
+	// Before the workspace comparison, because an unverified certificate's
+	// fields are whatever the sender chose to put in them: checking the
+	// workspace of a document nobody signed would be reading an attacker's mind
+	// and calling it a match.
+	if err := cert.Verify(); err != nil {
+		return transport.CloseNotAMember, StrikeBadSignature,
+			"the other device's capability is not signed by the key it names as its issuer"
+	}
+	if cert.Workspace != ws {
+		// A strike, unlike the HELLO-level workspace mismatch above, and the
+		// difference is what the peer chose. The demultiplexer can send us a
+		// HELLO for another workspace; it cannot make a peer sign a capability
+		// for one workspace and present it to another.
+		return transport.CloseNotAMember, StrikeUnknownWorkspace,
+			"the other device's capability is for workspace " + cert.Workspace.Short() +
+				", not for this one"
+	}
+	return 0, "", ""
 }
 
 // intersect keeps the order of the local list, so the negotiated feature set is

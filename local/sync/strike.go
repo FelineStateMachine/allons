@@ -1,6 +1,9 @@
 package sync
 
 import (
+	"context"
+	"fmt"
+	"log/slog"
 	stdsync "sync"
 	"time"
 
@@ -54,8 +57,16 @@ const (
 	// StrikeUnauthorizedOp is an operation its author had no capability to
 	// write.
 	StrikeUnauthorizedOp = StrikeReason(diag.ReasonUnauthorized)
-	// StrikeUnknownWorkspace is a HELLO for a workspace this device does not
-	// hold, or one whose proof does not cover this connection.
+	// StrikeUnknownWorkspace is a claim about a workspace the peer had no
+	// business making: a capability signed for one workspace and presented to
+	// another.
+	//
+	// It is deliberately *not* earned by a HELLO that merely names another
+	// workspace. One endpoint serves every workspace on the device
+	// (DESIGN.md §1) and the demultiplexer in front of the engine picks which
+	// workspace reads a connection before HELLO is decoded, so a mismatch there
+	// is at least as likely to be this device's routing as the peer's fault —
+	// see negotiate. What remains here is the part the peer signed.
 	StrikeUnknownWorkspace StrikeReason = "unknown_workspace"
 )
 
@@ -119,19 +130,43 @@ type strikeVerdict struct {
 // anyway (DESIGN.md §9.1 keeps the two identities apart for the opposite
 // reason, and this is the case where the endpoint is the right key).
 //
-// LEFT FOR the milestone that adds a table for it: the across-sessions count and
-// the persistent block live in this process and not on disk, so a restart
-// forgives a blocked peer. DESIGN.md §6.1 has no table for it and `sync` cannot
-// write one — the Log interface deliberately cannot create rows. Recorded in
-// docs/deferred.md.
+// # What survives a restart, and what must not
+//
+// Until v0.2.0 the whole ledger lived in this process, so a restart forgave a
+// blocked peer and the second of §8.4's two limits bought nothing: a peer that
+// wanted ten free strikes only had to outlast one launch of the application.
+// `peer_strikes` (0002_identity.sql) is where it lives now, reached through
+// [Log] — `sync` cannot see SQL, deliberately, and an engine that could write a
+// row could write one the reducers never saw.
+//
+// Three fields are persisted and one is not. The across-sessions total, the
+// block, and a running quarantine survive, because each of them is a statement
+// about a device rather than about a conversation. The per-session count does
+// not: it exists to end a conversation that has gone wrong, and carrying it
+// across a restart would treat a truncated frame from last week as evidence
+// about this morning.
+//
+// The in-memory map stays authoritative while the process runs. A write that
+// fails is logged and does not fail the strike — a full disk must not be the
+// reason a peer sending garbage keeps its session — so the durable half can lag
+// the live one by one restart in that case, which is stated rather than hidden.
 type strikeLedger struct {
 	limit      int
 	persistent int
 	quarantine time.Duration
 	now        func() time.Time
+	store      strikeStore
+	log        *slog.Logger
 
 	mu stdsync.Mutex
 	by map[transport.EndpointID]*strikeRecord
+}
+
+// strikeStore is the durable half of the ledger: the two [Log] methods it uses,
+// named separately so the ledger's dependency is legible as what it is.
+type strikeStore interface {
+	LoadPeerStrikes(ctx context.Context) ([]PeerStrike, error)
+	SavePeerStrike(ctx context.Context, rec PeerStrike) error
 }
 
 type strikeRecord struct {
@@ -139,22 +174,79 @@ type strikeRecord struct {
 	total   int
 	until   time.Time
 	blocked bool
+	reason  StrikeReason
+	at      time.Time
 }
 
-func newStrikeLedger(limit, persistent int, quarantine time.Duration, now func() time.Time) *strikeLedger {
+// durable renders one record for the store. It is taken under the ledger's lock
+// and written outside it: the write is I/O, and holding a mutex that the accept
+// path takes across a disk write would make one slow write stall every peer.
+func (r *strikeRecord) durable(ep transport.EndpointID) PeerStrike {
+	return PeerStrike{
+		Endpoint:         ep,
+		Strikes:          r.total,
+		Blocked:          r.blocked,
+		QuarantinedUntil: r.until,
+		LastReason:       string(r.reason),
+		LastStrikeAt:     r.at,
+	}
+}
+
+func newStrikeLedger(limit, persistent int, quarantine time.Duration, now func() time.Time,
+	store strikeStore, log *slog.Logger) *strikeLedger {
 	return &strikeLedger{
 		limit:      limit,
 		persistent: persistent,
 		quarantine: quarantine,
 		now:        now,
+		store:      store,
+		log:        log,
 		by:         make(map[transport.EndpointID]*strikeRecord),
 	}
 }
 
-// record adds one strike and reports what it means.
-func (l *strikeLedger) record(ep transport.EndpointID) strikeVerdict {
+// load reads the durable ledger. The engine calls it once, at Start, before any
+// connection can be accepted or dialed.
+//
+// An error is returned rather than logged and swallowed. A ledger that could not
+// be read is a ledger whose blocks cannot be honoured, and starting anyway would
+// mean silently forgiving every blocked peer — which is the precise defect this
+// table exists to fix, reintroduced by the error path.
+func (l *strikeLedger) load(ctx context.Context) error {
+	recs, err := l.store.LoadPeerStrikes(ctx)
+	if err != nil {
+		return fmt.Errorf("sync: read the peer strike ledger: %w", err)
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	for _, rec := range recs {
+		l.by[rec.Endpoint] = &strikeRecord{
+			total:   rec.Strikes,
+			until:   rec.QuarantinedUntil,
+			blocked: rec.Blocked,
+			reason:  StrikeReason(rec.LastReason),
+			at:      rec.LastStrikeAt,
+		}
+	}
+	return nil
+}
+
+// persist writes one endpoint's record, reporting a failure rather than
+// returning it. See the type comment for why a failed write does not fail the
+// strike.
+func (l *strikeLedger) persist(ctx context.Context, rec PeerStrike) {
+	if err := l.store.SavePeerStrike(ctx, rec); err != nil {
+		l.log.Error("could not persist a peer's strike record, so it will not survive a restart",
+			slog.String("endpoint", shortEndpoint(rec.Endpoint)),
+			slog.Int("strikes", rec.Strikes),
+			slog.Bool("blocked", rec.Blocked),
+			slog.String("err", err.Error()))
+	}
+}
+
+// record adds one strike and reports what it means.
+func (l *strikeLedger) record(ctx context.Context, ep transport.EndpointID, reason StrikeReason) strikeVerdict {
+	l.mu.Lock()
 
 	r := l.by[ep]
 	if r == nil {
@@ -163,6 +255,8 @@ func (l *strikeLedger) record(ep transport.EndpointID) strikeVerdict {
 	}
 	r.session++
 	r.total++
+	r.reason = reason
+	r.at = l.now()
 
 	v := strikeVerdict{Session: r.session, Total: r.total}
 	if r.total >= l.persistent {
@@ -177,6 +271,10 @@ func (l *strikeLedger) record(ep transport.EndpointID) strikeVerdict {
 		r.until = l.now().Add(l.quarantine)
 		r.session = 0
 	}
+	rec := r.durable(ep)
+	l.mu.Unlock()
+
+	l.persist(ctx, rec)
 	return v
 }
 
@@ -229,8 +327,13 @@ func (l *strikeLedger) state(ep transport.EndpointID) (strikes int, until time.T
 
 // clear forgives an endpoint entirely: the user action DESIGN.md §8.4's
 // persistent block requires.
-func (l *strikeLedger) clear(ep transport.EndpointID) {
+//
+// The durable row goes with it. A block that a user cleared and a restart
+// restored would be worse than one that never cleared, because the user has
+// already been told it worked.
+func (l *strikeLedger) clear(ctx context.Context, ep transport.EndpointID) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	delete(l.by, ep)
+	l.mu.Unlock()
+	l.persist(ctx, PeerStrike{Endpoint: ep})
 }

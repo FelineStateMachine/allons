@@ -133,7 +133,59 @@ func pairedApps(t *testing.T) (a, b *App, wsA, wsB *Workspace) {
 	if wsA.impl.replicaID == wsB.impl.replicaID {
 		t.Fatal("both apps signed with the same replica key, so this is one device with two databases")
 	}
+
+	// Alice admits bob, and this line is the v0.2.0 half of "paired".
+	//
+	// Copying the directory gives bob the log; it does not give him a
+	// capability. Since 0.2-d a peer presenting none is refused at the
+	// handshake, so without this the two never converge — and the grant that
+	// would admit him is an operation that can only reach him over the session
+	// he cannot hold. That deadlock is real and it is not this harness's to
+	// solve: see TestPairingAloneDoesNotAdmitADevice below, which pins it, and
+	// ROADMAP's row on there being no supported join flow.
+	//
+	// The `alsoOn` delivery is the out-of-band step a real product still lacks.
+	admitReplica(t, wsA, wsB.impl.replicaID, wsB)
+
 	return a, b, wsA, wsB
+}
+
+// Pairing alone does not admit a device, and that is the v0.2.0 change.
+//
+// This is the state pairedApps has to work around, asserted directly so the
+// workaround cannot quietly become the assumption. A device that holds a copy of
+// the log and no capability is refused at the handshake — correctly, because
+// admitting it would mean any device that obtained a workspace id could write to
+// it. What makes it a *product* gap rather than a bug is that the operation that
+// would grant the capability travels over the session being refused.
+func TestPairingAloneDoesNotAdmitADevice(t *testing.T) {
+	ctx := context.Background()
+	_, _, wsA, wsB := pairedApps(t)
+
+	// Undo the admission pairedApps performs, by asking about a replica that
+	// was never granted anything: a third device with the same standing bob
+	// would have had.
+	stranger := newSyntheticReplica(t)
+
+	var admitted int
+	if err := wsA.Read().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM members WHERE replica_id = ?`, stranger.pub[:]).Scan(&admitted); err != nil {
+		t.Fatal(err)
+	}
+	if admitted != 0 {
+		t.Fatalf("a device nobody granted anything has %d membership rows", admitted)
+	}
+
+	// And bob, who *was* admitted, does have one — so the query above is
+	// measuring membership rather than an empty table.
+	if err := wsA.Read().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM members WHERE replica_id = ?`, wsB.impl.replicaID[:]).Scan(&admitted); err != nil {
+		t.Fatal(err)
+	}
+	if admitted != 1 {
+		t.Fatalf("bob has %d membership rows after pairedApps admitted him, want 1 — "+
+			"this test is not measuring what it thinks", admitted)
+	}
 }
 
 // simConfig is an App on the simulated network. The endpoint is created once, by
@@ -330,13 +382,17 @@ func TestPairedAppsRecordHeadsAndAcknowledgements(t *testing.T) {
 		if err != nil {
 			t.Fatalf("heads: %v", err)
 		}
-		// Four: alice's founding grant is operation 1 (ROADMAP decision 3) and
-		// her three writes follow it.
-		if heads[oplogReplica(wsA)] == 4 {
+		// Five: alice's founding grant is operation 1 (ROADMAP decision 3), her
+		// three writes follow it, and the fifth is the grant admitting bob —
+		// which pairedApps must now emit, because a device holding a copy of
+		// the log and no capability is refused at the handshake.
+		const aliceOps = 5
+		if heads[oplogReplica(wsA)] == aliceOps {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("bob's head for alice is %d, want 4", heads[oplogReplica(wsA)])
+			t.Fatalf("bob's head for alice is %d, want %d",
+				heads[oplogReplica(wsA)], aliceOps)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}

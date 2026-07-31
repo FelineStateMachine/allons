@@ -5,7 +5,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 
+	"github.com/FelineStateMachine/allons/local/auth"
+	"github.com/FelineStateMachine/allons/local/diag"
 	"github.com/FelineStateMachine/allons/local/oplog"
 	"github.com/FelineStateMachine/allons/local/sync"
 )
@@ -45,8 +48,12 @@ type syncLog struct{ ws *workspaceImpl }
 var _ sync.Log = (*syncLog)(nil)
 
 // Descriptor is what HELLO announces about this workspace (DESIGN.md §8.1).
-func (l *syncLog) Descriptor(context.Context) (sync.Descriptor, error) {
+func (l *syncLog) Descriptor(ctx context.Context) (sync.Descriptor, error) {
 	w := l.ws
+	cert, err := l.capability(ctx)
+	if err != nil {
+		return sync.Descriptor{}, err
+	}
 	return sync.Descriptor{
 		WorkspaceID: oplog.WorkspaceID(w.id),
 		ReplicaID:   oplog.ReplicaID(w.replicaID),
@@ -58,14 +65,208 @@ func (l *syncLog) Descriptor(context.Context) (sync.Descriptor, error) {
 		SchemaVersion:     w.app.cfg.Schema.AppSchemaVersion,
 		SchemaMinReadable: w.app.cfg.Schema.AppSchemaMinReadable,
 		SchemaHash:        w.app.cfg.Schema.Hash,
-		// MembershipCert is empty, and that is not an oversight: there is no
-		// `auth` package until v0.2.0, so this device holds no capability to
-		// send and no peer could chain one to an owner if it did
-		// (DESIGN.md §9.2, and the LEFT FOR note in local/sync/handshake.go).
-		// Putting a v0.1.0 invention in the field §9.5's certificate is spoken
-		// for would be exactly the payload reuse local/vocabulary.go forbids.
-		MembershipCert: nil,
+		// The capability this device presents, so a peer that has never heard of
+		// us can start authorizing us without a third party (DESIGN.md §9.2).
+		// Empty when this replica holds no membership at all, which is a real
+		// state — a fresh key in a copied workspace, or a device between an
+		// invitation and its grant — and one every peer will refuse the session
+		// for, correctly.
+		MembershipCert: cert,
 	}, nil
+}
+
+// capability reads the certificate this replica presents in HELLO.
+//
+// # Which bytes, and what they actually say
+//
+// `members.cert` is "the signed capability, retained verbatim"
+// (0001_framework.sql:38) and it is the certificate the *granter* carried when
+// conferring this replica's role — local/auth_reduce.go stores `Grant.IssuerCert`
+// — not a certificate whose subject is this replica. For the founder those are
+// the same document, because a workspace's first owner grants itself
+// (ROADMAP decision 3). For every other member they are not, and DESIGN.md §8.1's
+// "our capability" therefore has no exact byte sequence at v0.2.0: a grant is an
+// operation, and nothing in §9.2's frozen formats mints a certificate *about* the
+// device being granted. This sends the bytes that exist and the one thing they
+// genuinely establish is that this replica's membership descends from a
+// certificate somebody signed.
+//
+// That gap is why the receiving side does not try to chain this to an owner from
+// the bytes alone. It checks what a certificate can prove on its own
+// (local/sync/handshake.go, checkCapability) and asks the log for the rest
+// (AdmitPeer below). Reported rather than papered over: minting a subject
+// certificate at grant time would be a new field in a frozen payload, which is
+// not this unit's to add.
+func (l *syncLog) capability(ctx context.Context) ([]byte, error) {
+	var cert []byte
+	err := l.ws.store.Read().QueryRowContext(ctx,
+		`SELECT cert FROM members WHERE workspace_id = ? AND replica_id = ?`,
+		l.ws.id, ReplicaID(l.ws.replicaID)).Scan(&cert)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		// No row means no capability, which is a fact and not a failure: this
+		// replica has not been granted anything yet. Sending nothing is what lets
+		// the peer say so in words rather than timing out.
+		return nil, nil
+	case err != nil:
+		return nil, fmt.Errorf("local: read this replica's capability: %w", err)
+	}
+	return cert, nil
+}
+
+// AdmitPeer decides whether a peer may hold a session (DESIGN.md §9.2).
+//
+// # Which clock, and why the answer is "none"
+//
+// The question is answered from `members`, which local/membership.go recomputes
+// from the record set on every membership operation: a subject's role is
+// resolved at the newest record naming it, so the table is a pure function of the
+// replicated log and of nothing else. Two replicas holding the same log agree
+// about who is a member without either consulting a clock.
+//
+// That is deliberate rather than convenient. DESIGN.md §9.3 rule 5 evaluates a
+// capability's window at the *operation's* HLC precisely so that two receivers
+// reach the same verdict about the same operation forever. A handshake has no
+// operation and therefore no HLC, so there is no correct instant to evaluate a
+// window at, and both available substitutes are wrong: wall clock contradicts
+// rule 5 and hands the decision to whichever device has the worse clock, and this
+// replica's own HLC reading would make one device refuse a peer that another
+// device is happily talking to, for a reason neither could explain. Expiry and
+// revocation still stop a session — they remove the `members` row — but as a
+// consequence of what the log says, never of what a clock says.
+//
+// # What a refusal costs, and what it does not
+//
+// A refusal is not a strike. "Not a member yet" is the ordinary condition of a
+// device between an invitation and the grant that answers it, and DESIGN.md
+// §8.4's block is now durable, so striking here would let a device make itself
+// permanently unreachable by being early.
+func (l *syncLog) AdmitPeer(ctx context.Context, peer sync.PeerIdentity) (sync.Admission, error) {
+	var role int64
+	err := l.ws.store.Read().QueryRowContext(ctx,
+		`SELECT role FROM members WHERE workspace_id = ? AND replica_id = ?`,
+		l.ws.id, ReplicaID(peer.Replica)).Scan(&role)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return sync.Admission{
+			Reason: "this workspace has no record that " + peer.Replica.Short() +
+				" is a member; it needs a capability from an admin or an owner",
+		}, nil
+	case err != nil:
+		// Returned, not converted into a refusal. A database that cannot be read
+		// is not a peer that is not a member, and recording one as the other would
+		// put a device in the peers panel as unauthorized because a disk was busy.
+		return sync.Admission{}, fmt.Errorf("local: read the membership of %s: %w",
+			peer.Replica.Short(), err)
+	}
+	return sync.Admission{Admitted: true, Role: auth.Role(role).String()}, nil
+}
+
+// LoadPeerStrikes reads the durable half of DESIGN.md §8.4's ledger.
+//
+// The table has existed since 0002_identity.sql and nothing read or wrote it
+// until now, so a persistent block — the one §8.4 says "requires user action" —
+// was cleared by quitting the application. That made the second of the two limits
+// buy nothing: a peer wanting ten free strikes only had to outlast one launch.
+func (l *syncLog) LoadPeerStrikes(ctx context.Context) ([]sync.PeerStrike, error) {
+	rows, err := l.ws.store.Read().QueryContext(ctx,
+		`SELECT endpoint_id, strikes, blocked, quarantined_until, last_reason, last_strike_at
+		   FROM peer_strikes WHERE workspace_id = ? ORDER BY endpoint_id`, l.ws.id)
+	if err != nil {
+		return nil, fmt.Errorf("local: read the peer strike ledger: %w", err)
+	}
+	defer rows.Close()
+
+	var out []sync.PeerStrike
+	for rows.Next() {
+		var (
+			endpoint          []byte
+			strikes, blocked  int64
+			until, lastStrike sql.NullInt64
+			reason            sql.NullString
+		)
+		if err := rows.Scan(&endpoint, &strikes, &blocked, &until, &reason, &lastStrike); err != nil {
+			return nil, fmt.Errorf("local: read the peer strike ledger: %w", err)
+		}
+		rec := sync.PeerStrike{
+			Strikes:    int(strikes),
+			Blocked:    blocked != 0,
+			LastReason: reason.String,
+		}
+		copy(rec.Endpoint[:], endpoint)
+		if until.Valid {
+			rec.QuarantinedUntil = time.UnixMilli(until.Int64)
+		}
+		if lastStrike.Valid {
+			rec.LastStrikeAt = time.UnixMilli(lastStrike.Int64)
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+// SavePeerStrike persists one endpoint's record, or forgets it.
+//
+// It writes through the store rather than through [Workspace.Commit], for the
+// reason RecordAck gives: `peer_strikes` is framework bookkeeping, no operation
+// is authored, no reducer runs, and going through Commit would refresh every
+// state projection with an empty changed-set — a full read-model rebuild for a
+// row that says a peer sent a bad frame.
+//
+// A record with nothing in it deletes the row. That is the shape [sync.Log]
+// specifies, and the reason to honour it literally is that Engine.Unblock is a
+// user saying "this device is welcome again": a row left behind saying zero
+// strikes would be indistinguishable from a device that has never misbehaved,
+// which is exactly what the user asked for, so storing it would be storing
+// nothing at a cost.
+func (l *syncLog) SavePeerStrike(ctx context.Context, rec sync.PeerStrike) error {
+	forget := rec.Strikes == 0 && !rec.Blocked && rec.QuarantinedUntil.IsZero()
+	err := l.ws.store.Write(ctx, func(tx *sql.Tx) error {
+		if forget {
+			_, err := tx.ExecContext(ctx,
+				`DELETE FROM peer_strikes WHERE workspace_id = ? AND endpoint_id = ?`,
+				l.ws.id, rec.Endpoint[:])
+			return err
+		}
+		_, err := tx.ExecContext(ctx,
+			`INSERT INTO peer_strikes
+			   (workspace_id, endpoint_id, strikes, blocked, quarantined_until,
+			    last_reason, last_strike_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT (workspace_id, endpoint_id) DO UPDATE SET
+			   strikes = excluded.strikes, blocked = excluded.blocked,
+			   quarantined_until = excluded.quarantined_until,
+			   last_reason = excluded.last_reason,
+			   last_strike_at = excluded.last_strike_at`,
+			l.ws.id, rec.Endpoint[:], int64(rec.Strikes), boolInt(rec.Blocked),
+			nullMillis(rec.QuarantinedUntil), nullText(rec.LastReason),
+			nullMillis(rec.LastStrikeAt))
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("local: record strikes for endpoint %s: %w",
+			diag.ShortID(rec.Endpoint[:]), err)
+	}
+	return nil
+}
+
+// boolInt renders a Go bool for a STRICT table's INTEGER column, which is what
+// 0002_identity.sql declares `blocked` as.
+func boolInt(b bool) int64 {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// nullMillis renders a zero time as NULL rather than as the Unix epoch, because
+// `quarantined_until INTEGER, NULL = not quarantined` and 1970 would read as a
+// quarantine that expired fifty years ago — the same value, a different claim.
+func nullMillis(t time.Time) any {
+	if t.IsZero() {
+		return nil
+	}
+	return t.UnixMilli()
 }
 
 // Heads reports how much of each replica's sequence this workspace holds.

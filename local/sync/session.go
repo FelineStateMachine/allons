@@ -263,7 +263,7 @@ func (s *session) handshake(ctx context.Context) error {
 	if err := s.writeDirect(wire.Of(hello)); err != nil {
 		return err
 	}
-	peerHello, err := expect(s, func(m wire.Message) (*wire.Hello, bool) {
+	peerHello, err := expect(s, ctx, func(m wire.Message) (*wire.Hello, bool) {
 		h, ok := m.(*wire.Hello)
 		return h, ok
 	})
@@ -271,7 +271,7 @@ func (s *session) handshake(ctx context.Context) error {
 		return err
 	}
 
-	neg, ack := negotiate(localHello{
+	neg, ack, strike := negotiate(localHello{
 		desc:     desc,
 		maxFrame: s.e.opts.MaxFrame,
 		features: s.e.features,
@@ -279,6 +279,39 @@ func (s *session) handshake(ctx context.Context) error {
 		remoteEP: remoteEP,
 		binding:  binding,
 	}, peerHello)
+
+	// Membership, DESIGN.md §9.2, and it is asked of the log rather than of the
+	// certificate because only the log knows whether the certificate's issuer
+	// ever held what it conferred. negotiate has already done the half that
+	// needs nobody else — the certificate decodes, verifies under the key it
+	// names, and is for this workspace — so what is left is the question a
+	// stranger's self-signed certificate cannot answer.
+	//
+	// A refusal here earns no strike. "Not a member yet" is the ordinary state
+	// of a device between being invited and its grant arriving, and a durable
+	// block for it (§8.4, now surviving a restart) would make the invitation
+	// unredeemable by the peer that issued it.
+	if ack.Accepted {
+		adm, err := s.e.lg.AdmitPeer(ctx, PeerIdentity{
+			Replica:  oplog.ReplicaID(peerHello.ReplicaID),
+			Endpoint: remoteEP,
+			Cert:     peerHello.MembershipCert,
+		})
+		switch {
+		case err != nil:
+			// The store could not be read. That is not the peer's fault and must
+			// not be recorded as if it were: no strike, no semantic backoff, and
+			// the session ends on the network budget.
+			return fmt.Errorf("sync: decide whether %s is a member: %w",
+				oplog.ReplicaID(peerHello.ReplicaID).Short(), err)
+		case !adm.Admitted:
+			ack = &wire.HelloAck{
+				Accepted: false,
+				Code:     transport.CloseNotAMember,
+				Reason:   adm.Reason,
+			}
+		}
+	}
 
 	// The mutual proof. By now both nonces exist — as commitments, one in each
 	// HELLO — so this signature covers a value that cannot recur between two
@@ -291,10 +324,10 @@ func (s *session) handshake(ctx context.Context) error {
 		return err
 	}
 	if !ack.Accepted {
-		return s.refuse(peerHello.ReplicaID, ack.Code, ack.Reason)
+		return s.refuse(ctx, peerHello.ReplicaID, ack.Code, ack.Reason, strike)
 	}
 
-	peerAck, err := expect(s, func(m wire.Message) (*wire.HelloAck, bool) {
+	peerAck, err := expect(s, ctx, func(m wire.Message) (*wire.HelloAck, bool) {
 		a, ok := m.(*wire.HelloAck)
 		return a, ok
 	})
@@ -314,8 +347,9 @@ func (s *session) handshake(ctx context.Context) error {
 	// demonstrate is one where "this peer is who it claims" rests on the
 	// transport alone, and DESIGN.md §9.1 exists precisely so that it does not.
 	if !verifyProof(peerHello.ReplicaID, wire.DomainSession, neg.SessionBinding, peerAck.SessionProof) {
-		return s.refuse(peerHello.ReplicaID, transport.CloseBadProof,
-			"the other device's session proof does not cover this connection's nonces")
+		return s.refuse(ctx, peerHello.ReplicaID, transport.CloseBadProof,
+			"the other device's session proof does not cover this connection's nonces",
+			StrikeBadSignature)
 	}
 
 	s.remote = oplog.ReplicaID(peerHello.ReplicaID)
@@ -350,33 +384,59 @@ func (s *session) handshake(ctx context.Context) error {
 	return s.consumeHeads(ctx, peerHello.Heads)
 }
 
-// refuse ends a handshake we are rejecting, striking when the reason is one
-// DESIGN.md §8.4 counts.
+// refuse ends a handshake we are rejecting, striking when the caller says the
+// refusal is one DESIGN.md §8.4 counts.
 //
 // Only identity failures are strikes. An incompatible protocol version or an
 // unreadable schema is a peer that is old, not a peer that is hostile, and
 // ejecting it would break exactly the mixed-version mesh §10.2 goes out of its
 // way to keep converging.
-func (s *session) refuse(replica [32]byte, code uint32, reason string) error {
+//
+// The strike is a parameter and no longer derived from the close code, which is
+// what this did until v0.2.0. [transport.CloseNotAMember] now covers a peer with
+// no capability, a peer whose capability does not verify, a HELLO for another
+// workspace and a peer the log does not know, and only some of those are the
+// peer's doing — see negotiate and checkCapability. Deriving a *durable* block
+// from a code that means four things would eject devices for being a version
+// behind.
+func (s *session) refuse(ctx context.Context, replica [32]byte, code uint32, reason string, strike StrikeReason) error {
 	peer := oplog.ReplicaID(replica)
 	s.peer.set(PeerIncompatible, reason)
 	s.e.log.Warn("handshake refused",
 		slog.String(diag.AttrPeer, peer.Short()),
 		slog.Uint64("close_code", uint64(code)),
+		// The reason code is what a diagnostics query groups by; the prose beside
+		// it is what a user reads (DESIGN.md §14.2). A refusal that carried only
+		// the prose would be a support call nobody can aggregate.
+		slog.String(diag.AttrReasonCode, refusalCode(code)),
 		slog.String("reason", reason))
 
-	switch code {
-	case transport.CloseNotAMember:
-		if err := s.strike(peer, StrikeUnknownWorkspace, reason); err != nil {
-			return err
-		}
-	case transport.CloseBadProof:
-		if err := s.strike(peer, StrikeBadSignature, reason); err != nil {
+	if strike != "" {
+		if err := s.strike(ctx, peer, strike, reason); err != nil {
 			return err
 		}
 	}
 	_ = s.conn.CloseWith(code, reason)
 	return &handshakeRefusal{code: code, reason: reason}
+}
+
+// refusalCode maps a close code onto DESIGN.md §14.2's closed set, for the log
+// line only.
+//
+// §14.2's codes describe why an *operation* was refused, and a handshake refuses
+// no operation, so most codes here are borrowed rather than exact. Only the two
+// that fit are used and everything else is left blank: inventing a code for
+// "protocol too old" would put a value in a field no rejection produced, and
+// §14.2's set is closed precisely so that a query over it means something.
+func refusalCode(code uint32) string {
+	switch code {
+	case transport.CloseNotAMember:
+		return string(diag.ReasonUnauthorized)
+	case transport.CloseSchemaHashMismatch:
+		return string(diag.ReasonSchemaHashMismatch)
+	default:
+		return ""
+	}
 }
 
 // expect reads control frames until one is of the wanted type. Frames carrying
@@ -385,7 +445,7 @@ func (s *session) refuse(replica [32]byte, code uint32, reason string) error {
 //
 // A function rather than a method because Go does not permit type parameters on
 // methods.
-func expect[T any](s *session, want func(wire.Message) (T, bool)) (T, error) {
+func expect[T any](s *session, ctx context.Context, want func(wire.Message) (T, bool)) (T, error) {
 	var zero T
 	for {
 		f, err := wire.ReadFrame(s.ctrl, s.e.opts.MaxFrame)
@@ -397,7 +457,7 @@ func expect[T any](s *session, want func(wire.Message) (T, bool)) (T, error) {
 			// established (DESIGN.md §8.4). The strike is recorded against the
 			// endpoint, which is the only thing known about the sender at this
 			// point — see strikeLedger for why that is the right key.
-			fatal, resume := s.strikeForFrameError(oplog.ReplicaID{}, err)
+			fatal, resume := s.strikeForFrameError(ctx, oplog.ReplicaID{}, err)
 			if fatal != nil {
 				return zero, fatal
 			}
@@ -423,9 +483,9 @@ func expect[T any](s *session, want func(wire.Message) (T, bool)) (T, error) {
 // It logs at WARN with the peer's replica identity and a stable reason code,
 // which §14.2 requires and which is the whole diagnostic value of the mechanism:
 // "this device was ejected" is only actionable next to *what it did*.
-func (s *session) strike(replica oplog.ReplicaID, reason StrikeReason, detail string) error {
+func (s *session) strike(ctx context.Context, replica oplog.ReplicaID, reason StrikeReason, detail string) error {
 	ep := s.conn.Remote()
-	v := s.e.strikes.record(ep)
+	v := s.e.strikes.record(ctx, ep, reason)
 
 	s.e.log.Warn("peer strike",
 		slog.String(diag.AttrPeer, replica.Short()),
@@ -473,12 +533,12 @@ func (s *session) strike(replica oplog.ReplicaID, reason StrikeReason, detail st
 // An **I/O error** is the network. It costs no strike at all, because a flaky
 // link is nobody's misbehaviour and ejecting a peer for one would tell a user
 // their own laptop was hostile.
-func (s *session) strikeForFrameError(replica oplog.ReplicaID, err error) (fatal error, resume bool) {
+func (s *session) strikeForFrameError(ctx context.Context, replica oplog.ReplicaID, err error) (fatal error, resume bool) {
 	switch {
 	case errors.Is(err, wire.ErrTooLarge):
-		return s.strike(replica, StrikeOversizeFrame, err.Error()), false
+		return s.strike(ctx, replica, StrikeOversizeFrame, err.Error()), false
 	case errors.Is(err, wire.ErrMalformed):
-		serr := s.strike(replica, StrikeMalformedFrame, err.Error())
+		serr := s.strike(ctx, replica, StrikeMalformedFrame, err.Error())
 		return serr, serr == nil
 	default:
 		return nil, false
@@ -524,7 +584,7 @@ func (s *session) readControl(ctx context.Context) error {
 		case errors.Is(err, wire.ErrUnknownMessage):
 			continue
 		case err != nil:
-			fatal, resume := s.strikeForFrameError(s.remote, err)
+			fatal, resume := s.strikeForFrameError(ctx, s.remote, err)
 			if fatal != nil {
 				return fatal
 			}
@@ -568,7 +628,7 @@ func (s *session) handle(ctx context.Context, m wire.Message) error {
 		// state machine has no place for: DESIGN.md §8.4's "malformed frames".
 		// Striking rather than merely erroring matters because renegotiation is
 		// the cheapest way to make a peer redo the expensive part of a session.
-		if err := s.strike(s.remote, StrikeMalformedFrame,
+		if err := s.strike(ctx, s.remote, StrikeMalformedFrame,
 			"a hello arrived on an established session"); err != nil {
 			return err
 		}
@@ -865,7 +925,7 @@ func (s *session) drainOps(ctx context.Context, r io.Reader) error {
 		case errors.Is(err, wire.ErrUnknownMessage):
 			continue
 		case err != nil:
-			fatal, resume := s.strikeForFrameError(s.remote, err)
+			fatal, resume := s.strikeForFrameError(ctx, s.remote, err)
 			if fatal != nil {
 				return fatal
 			}
@@ -879,7 +939,7 @@ func (s *session) drainOps(ctx context.Context, r io.Reader) error {
 
 		ops, ok := f.Msg.(*wire.Ops)
 		if !ok {
-			if serr := s.strike(s.remote, StrikeMalformedFrame,
+			if serr := s.strike(ctx, s.remote, StrikeMalformedFrame,
 				"an operation stream carried something else"); serr != nil {
 				return serr
 			}
@@ -890,7 +950,7 @@ func (s *session) drainOps(ctx context.Context, r io.Reader) error {
 		// sender never sent, and anti-entropy re-requests whatever this stream
 		// does not deliver.
 		if len(ops.Envelopes) > wire.MaxOpsPerFrame {
-			if serr := s.strike(s.remote, StrikeOversizeFrame,
+			if serr := s.strike(ctx, s.remote, StrikeOversizeFrame,
 				fmt.Sprintf("an ops frame carried %d envelopes, limit %d",
 					len(ops.Envelopes), wire.MaxOpsPerFrame)); serr != nil {
 				return serr
@@ -942,7 +1002,7 @@ func (s *session) queueOps(ctx context.Context, raw [][]byte) error {
 			// A malformed envelope costs that envelope and a strike, never the
 			// batch: refusing the rest over one bad one would hand any member a
 			// cheap denial of service (DESIGN.md §8.4).
-			if serr := s.strike(s.remote, StrikeMalformedFrame, err.Error()); serr != nil {
+			if serr := s.strike(ctx, s.remote, StrikeMalformedFrame, err.Error()); serr != nil {
 				return serr
 			}
 			continue
@@ -1013,7 +1073,7 @@ func (s *session) applyBatch(ctx context.Context, batch opBatch) error {
 			if !striking {
 				continue
 			}
-			if serr := s.strike(s.remote, reason, "rejected operation: "+code); serr != nil {
+			if serr := s.strike(ctx, s.remote, reason, "rejected operation: "+code); serr != nil {
 				return serr
 			}
 		}

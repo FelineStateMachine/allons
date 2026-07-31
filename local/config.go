@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/FelineStateMachine/allons/local/auth"
 	"github.com/FelineStateMachine/allons/local/sync"
 	"github.com/FelineStateMachine/allons/local/transport"
 )
@@ -60,6 +61,25 @@ type Config struct {
 	// often anti-entropy runs, and whether Start brings the network up at all
 	// (DESIGN.md §3.1). The zero value replicates with the documented defaults.
 	Sync SyncConfig
+
+	// Policy decides which actor may emit which kind, for local commands and
+	// inbound remote operations alike (DESIGN.md §3.3: "Authors override
+	// per-kind or per-workspace by supplying their own Policy"). Nil means
+	// auth.DefaultPolicy, which auth.Authorize substitutes itself, so there is
+	// no defaulting step here that could disagree with it.
+	//
+	// An implementation must be a pure function of (actor, op, membership
+	// snapshot at op.HLC). It is consulted on the apply path and again by
+	// §9.4's re-evaluation pass over operations already applied, so one that
+	// consulted a clock or a connection would give a different answer on the
+	// replay than it gave the first time — and the two together are how a
+	// workspace diverges from itself.
+	//
+	// **It is not consulted yet.** local/emit.go's tx.authorize passes
+	// auth.DefaultPolicy{} literally, and changing that line belongs to the
+	// unit that owns that file. Setting this today changes no decision, and
+	// saying so here is better than a field that looks wired.
+	Policy auth.Policy
 
 	// Clock overrides the wall-clock source. Tests and the simulator inject
 	// a virtual clock here; nothing else should set it.

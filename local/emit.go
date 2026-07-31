@@ -285,7 +285,12 @@ func (tx *Tx) apply(env oplog.Envelope) (ApplyResult, error) {
 // invented here.
 func (tx *Tx) authorize(h OpHeader, payload []byte) (auth.Decision, error) {
 	view := newMembershipView(tx.ctx, tx.sqlTx, tx.ws.id)
-	d := auth.Authorize(auth.DefaultPolicy{}, authHeader(h), payload, view)
+	// The application's policy, not the framework's. DESIGN.md §3.3 says authors
+	// "override per-kind or per-workspace by supplying their own Policy", and a
+	// hardwired DefaultPolicy here would make that sentence false however the
+	// field were spelled. A nil Policy is the ordinary case and needs no guard:
+	// auth.Authorize substitutes DefaultPolicy for it.
+	d := auth.Authorize(tx.ws.app.cfg.Policy, authHeader(h), payload, view)
 	// Checked after the decision, not before it: MembershipView's methods
 	// cannot return an error — they are pure questions about a snapshot — so a
 	// database that cannot be read answers "nothing is known", which

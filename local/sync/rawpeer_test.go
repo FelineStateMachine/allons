@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FelineStateMachine/allons/local/auth"
 	"github.com/FelineStateMachine/allons/local/oplog"
 	"github.com/FelineStateMachine/allons/local/transport"
 	"github.com/FelineStateMachine/allons/local/wire"
@@ -39,14 +40,29 @@ type rawPeer struct {
 	localEP transport.EndpointID
 	peerEP  transport.EndpointID
 
+	// cert is the capability this peer presents in HELLO. Since v0.2.0 a peer
+	// with none, or one the log does not know, is refused before it can misbehave
+	// at all — so a peer written to misbehave has to be a member first.
+	cert []byte
+
 	desc struct {
 		workspace  oplog.WorkspaceID
 		schemaHash [32]byte
 	}
 }
 
-// dialRaw connects a hand-written peer to a node's engine.
+// dialRaw connects a hand-written peer to a node's engine, as a member.
 func dialRaw(t *testing.T, from *memTransport, to *node, name string) *rawPeer {
+	t.Helper()
+	return dialRawAs(t, from, to, name, true)
+}
+
+// dialRawAs is dialRaw with the membership made explicit.
+//
+// Almost every test here wants a member, because §8.4's limits are about what a
+// peer does *after* it is let in and a stranger no longer gets that far. The one
+// that wants a stranger is the one about the door itself.
+func dialRawAs(t *testing.T, from *memTransport, to *node, name string, member bool) *rawPeer {
 	t.Helper()
 
 	pub, priv, err := ed25519.GenerateKey(nil)
@@ -76,6 +92,31 @@ func dialRaw(t *testing.T, from *memTransport, to *node, name string) *rawPeer {
 	copy(p.replica[:], pub)
 	p.desc.workspace = to.log.desc.WorkspaceID
 	p.desc.schemaHash = to.log.desc.SchemaHash
+	// Admitted by the same device that admitted every other replica, so what
+	// these tests exercise is DESIGN.md §8.4's limits and not §9.2's door.
+	if member {
+		p.cert = to.founder.grantKey(t, oplog.ReplicaID(p.replica))
+		return p
+	}
+	// A stranger, and deliberately not a stranger with *nothing*. It self-signs a
+	// capability naming itself an owner of this workspace, which is what an
+	// attacker who knows a workspace id can trivially produce — the workspace id
+	// is not a secret (local/pairing's package comment). The certificate is
+	// well-formed, verifies under the key it names as issuer, and is for the right
+	// workspace, so it passes every check that can be made from the bytes alone.
+	//
+	// What refuses it is the log. Without this the stranger would be turned away
+	// at the certificate check and the membership check would never run, so a
+	// build that ignored membership entirely would pass this file.
+	cert := auth.Cert{
+		Workspace: oplog.WorkspaceID(p.desc.workspace),
+		Subject:   auth.SubjectKey(p.replica),
+		Role:      auth.RoleOwner,
+	}
+	if err := cert.Sign(p.key); err != nil {
+		t.Fatalf("%s: sign a self-flattering capability: %v", name, err)
+	}
+	p.cert = cert.Marshal()
 	return p
 }
 
@@ -130,6 +171,7 @@ func (p *rawPeer) hello() (*wire.Hello, [32]byte) {
 		ReplicaID:       p.replica,
 		ChannelBinding:  binding[:],
 		Proof:           rawSign(p.key, wire.DomainHello, binding),
+		MembershipCert:  p.cert,
 		ProtocolVersion: wire.Version,
 		ProtocolMin:     wire.VersionMin,
 		SchemaVersion:   1,

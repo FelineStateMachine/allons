@@ -460,7 +460,7 @@ func New(opts Options) (*Engine, error) {
 		now:      opts.Now,
 		features: append([]string(nil), opts.Features...),
 		strikes: newStrikeLedger(opts.StrikeLimit, opts.PersistentStrikeLimit,
-			opts.StrikeQuarantine, opts.Now),
+			opts.StrikeQuarantine, opts.Now, opts.Log, opts.Logger),
 		resumed:   make(chan struct{}),
 		peers:     make(map[transport.EndpointID]*peer),
 		sessions:  make(map[transport.EndpointID]*session),
@@ -504,10 +504,18 @@ func (e *Engine) throttleDelay(replica oplog.ReplicaID) time.Duration {
 // across separate sessions is not a fault, and a block that cleared itself would
 // leave the reconnect loop free to keep costing us handshakes forever.
 func (e *Engine) Unblock(endpoint transport.EndpointID) {
-	e.strikes.clear(endpoint)
 	e.mu.Lock()
+	// The engine's own context when it is running, so that clearing a block
+	// during shutdown is cancelled with everything else rather than holding the
+	// quit open on a write. Background before Start, because there is no engine
+	// context yet and a user may unblock a peer before replication begins.
+	ctx := e.ctx
 	p := e.peers[endpoint]
 	e.mu.Unlock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	e.strikes.clear(ctx, endpoint)
 	if p != nil {
 		p.set(PeerIdle, "")
 	}
@@ -516,6 +524,29 @@ func (e *Engine) Unblock(endpoint transport.EndpointID) {
 
 // Start begins accepting inbound connections and dialing known peers.
 func (e *Engine) Start(ctx context.Context) error {
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return errors.New("sync: engine is closed")
+	}
+	if e.started {
+		e.mu.Unlock()
+		return nil
+	}
+	e.mu.Unlock()
+
+	// The durable strike ledger, before anything can be dialed or accepted
+	// (DESIGN.md §8.4). Reading it here rather than in New keeps New's promise
+	// that it touches neither the network nor the log, and reading it before the
+	// loops start is what stops a blocked peer from slipping through the gap
+	// between "accepting" and "we know who is blocked".
+	if err := e.strikes.load(ctx); err != nil {
+		return err
+	}
+
+	// Re-checked, because the lock was given up across the read above. Two Starts
+	// racing both read the ledger, which is idempotent and cheap; only one of them
+	// may start the loops, which is what this decides.
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()

@@ -104,6 +104,11 @@ type replica struct {
 
 	key ed25519.PrivateKey
 	id  oplog.ReplicaID
+
+	// founder is the device that admitted this replica, kept so that a test
+	// needing one more member — a hand-written peer, say — can ask for a grant
+	// without reloading keys off disk.
+	founder *founder
 }
 
 // newWorkspaceTemplate creates one workspace, complete with its materialized
@@ -205,7 +210,8 @@ func newReplica(t *testing.T, template string, id local.WorkspaceID) *replica {
 	// The founding device grants the new one. See the founder type: without a
 	// capability every operation this replica authors would be stored unapplied.
 	r := &replica{t: t, app: app, ws: ws, key: key, id: rid}
-	loadFounder(t, template, id).grant(t, r)
+	r.founder = loadFounder(t, template, id)
+	r.founder.grant(t, r)
 	r.log = &wsLog{
 		ws: ws,
 		desc: sync.Descriptor{
@@ -214,10 +220,33 @@ func newReplica(t *testing.T, template string, id local.WorkspaceID) *replica {
 			SchemaVersion:     1,
 			SchemaMinReadable: 1,
 			SchemaHash:        schemaHash,
-			MembershipCert:    []byte("v0.2.0 will put a real capability here"),
+			// The real thing, read from `members` after the founder's grant has
+			// been applied — the same bytes local/synclog.go sends. A placeholder
+			// stopped working at v0.2.0: a HELLO whose certificate does not decode
+			// is refused with CloseNotAMember, which is the point of this unit.
+			MembershipCert: memberCert(t, ws, rid),
 		},
 	}
 	return r
+}
+
+// memberCert reads the capability this replica presents in HELLO. It is
+// deliberately the same query local/synclog.go makes, because a harness that
+// invented its own certificate would be testing a handshake no shipped device
+// performs.
+func memberCert(t *testing.T, ws *local.Workspace, replica oplog.ReplicaID) []byte {
+	t.Helper()
+	var cert []byte
+	err := ws.Read().QueryRowContext(context.Background(),
+		`SELECT cert FROM members WHERE workspace_id = ? AND replica_id = ?`,
+		ws.ID(), local.ReplicaID(replica)).Scan(&cert)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		t.Fatalf("read the capability of %s: %v", replica.Short(), err)
+	}
+	return cert
 }
 
 // emit authors one operation locally, the same way a command handler would.
@@ -422,6 +451,94 @@ func (l *wsLog) ackedSeq(t *testing.T, peer, of oplog.ReplicaID) uint64 {
 	return uint64(seq)
 }
 
+// AdmitPeer answers DESIGN.md §9.2's session question from `members`, which is
+// what local/synclog.go does and for the reason it gives there: the table is a
+// pure function of the replicated log, so the answer needs no clock.
+func (l *wsLog) AdmitPeer(ctx context.Context, peer sync.PeerIdentity) (sync.Admission, error) {
+	var role int64
+	err := l.ws.Read().QueryRowContext(ctx,
+		`SELECT role FROM members WHERE workspace_id = ? AND replica_id = ?`,
+		l.ws.ID(), local.ReplicaID(peer.Replica)).Scan(&role)
+	if errors.Is(err, sql.ErrNoRows) {
+		return sync.Admission{
+			Reason: "this workspace has no record that " + peer.Replica.Short() + " is a member",
+		}, nil
+	}
+	if err != nil {
+		return sync.Admission{}, err
+	}
+	return sync.Admission{Admitted: true, Role: "member"}, nil
+}
+
+// The durable strike ledger of DESIGN.md §8.4, over the real `peer_strikes`
+// table so that "survives a restart" means what it says.
+func (l *wsLog) LoadPeerStrikes(ctx context.Context) ([]sync.PeerStrike, error) {
+	rows, err := l.ws.Read().QueryContext(ctx,
+		`SELECT endpoint_id, strikes, blocked, quarantined_until, last_reason, last_strike_at
+		   FROM peer_strikes WHERE workspace_id = ? ORDER BY endpoint_id`, l.ws.ID())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []sync.PeerStrike
+	for rows.Next() {
+		var (
+			endpoint          []byte
+			strikes, blocked  int64
+			until, lastStrike sql.NullInt64
+			reason            sql.NullString
+		)
+		if err := rows.Scan(&endpoint, &strikes, &blocked, &until, &reason, &lastStrike); err != nil {
+			return nil, err
+		}
+		rec := sync.PeerStrike{
+			Strikes: int(strikes), Blocked: blocked != 0, LastReason: reason.String,
+		}
+		copy(rec.Endpoint[:], endpoint)
+		if until.Valid {
+			rec.QuarantinedUntil = time.UnixMilli(until.Int64)
+		}
+		if lastStrike.Valid {
+			rec.LastStrikeAt = time.UnixMilli(lastStrike.Int64)
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+func (l *wsLog) SavePeerStrike(ctx context.Context, rec sync.PeerStrike) error {
+	return l.ws.Commit(ctx, func(tx *local.Tx) error {
+		if rec.Strikes == 0 && !rec.Blocked && rec.QuarantinedUntil.IsZero() {
+			_, err := tx.Exec(`DELETE FROM peer_strikes WHERE workspace_id = ? AND endpoint_id = ?`,
+				tx.WorkspaceID(), rec.Endpoint[:])
+			return err
+		}
+		var until, at any
+		if !rec.QuarantinedUntil.IsZero() {
+			until = rec.QuarantinedUntil.UnixMilli()
+		}
+		if !rec.LastStrikeAt.IsZero() {
+			at = rec.LastStrikeAt.UnixMilli()
+		}
+		blocked := int64(0)
+		if rec.Blocked {
+			blocked = 1
+		}
+		_, err := tx.Exec(
+			`INSERT INTO peer_strikes
+			   (workspace_id, endpoint_id, strikes, blocked, quarantined_until, last_reason, last_strike_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT (workspace_id, endpoint_id) DO UPDATE SET
+			   strikes = excluded.strikes, blocked = excluded.blocked,
+			   quarantined_until = excluded.quarantined_until,
+			   last_reason = excluded.last_reason, last_strike_at = excluded.last_strike_at`,
+			tx.WorkspaceID(), rec.Endpoint[:], int64(rec.Strikes), blocked, until,
+			rec.LastReason, at)
+		return err
+	})
+}
+
 var _ sync.Log = (*wsLog)(nil)
 
 // ── file helpers ────────────────────────────────────────────────────────────
@@ -529,11 +646,32 @@ func loadFounder(t *testing.T, dir string, id local.WorkspaceID) *founder {
 	return f
 }
 
-// grant authors one grant from the founder and delivers it to every replica
-// built from this template, new and old. A capability a peer has not applied
-// authorizes nothing on that peer's side, and these tests move operations
-// between replicas by hand as often as through an engine.
+// grant admits one replica: it receives every grant issued before it existed,
+// joins the delivery list, and then gets one of its own.
+//
+// A capability a peer has not applied authorizes nothing on that peer's side,
+// and these tests move operations between replicas by hand as often as through
+// an engine.
 func (f *founder) grant(t *testing.T, r *replica) {
+	t.Helper()
+	foundersMu.Lock()
+	for _, prior := range f.issued {
+		applyGrant(t, r, prior)
+	}
+	f.replicas = append(f.replicas, r)
+	foundersMu.Unlock()
+	f.grantKey(t, r.id)
+}
+
+// grantKey authors one grant from the founder for any signing key and delivers
+// it to every replica built from this template. It returns the founder's own
+// certificate: the bytes a device granted this way presents in HELLO, and the
+// same ones `members.cert` retains for it (local/synclog.go, capability).
+//
+// It is separate from grant because a hand-written peer (rawpeer_test.go) has a
+// signing key and no workspace, and since v0.2.0 a peer the log does not know is
+// refused at the handshake — so those tests need membership without a database.
+func (f *founder) grantKey(t *testing.T, subject oplog.ReplicaID) []byte {
 	t.Helper()
 	foundersMu.Lock()
 	defer foundersMu.Unlock()
@@ -565,7 +703,7 @@ func (f *founder) grant(t *testing.T, r *replica) {
 		SchemaVer:   1,
 		Kind:        auth.KindGrant,
 		Payload: auth.Grant{
-			Subject:     r.id,
+			Subject:     subject,
 			SubjectUser: user,
 			Role:        auth.RoleEditor,
 			IssuerCert:  cert.Marshal(),
@@ -575,17 +713,14 @@ func (f *founder) grant(t *testing.T, r *replica) {
 		t.Fatalf("sign the grant: %v", err)
 	}
 
-	// The newcomer first receives every grant issued before it existed, then the
-	// new grant goes to everybody. After this every replica holds the same
-	// membership operations, whichever order they were built in.
-	for _, prior := range f.issued {
-		applyGrant(t, r, prior)
-	}
-	f.replicas = append(f.replicas, r)
+	// Delivered to everybody, so that after this every replica holds the same
+	// membership operations whichever order they were built in — which is what
+	// lets any pair of them admit each other's sessions.
 	f.issued = append(f.issued, env)
 	for _, target := range f.replicas {
 		applyGrant(t, target, env)
 	}
+	return cert.Marshal()
 }
 
 func applyGrant(t *testing.T, r *replica, env oplog.Envelope) {

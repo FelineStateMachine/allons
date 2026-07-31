@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 
 	"github.com/FelineStateMachine/allons/local/diag"
@@ -43,6 +44,17 @@ import (
 // wait, which is why a caller handing over a million operations gets them
 // split rather than served in one lock hold. §19.1 names this contention as
 // the risk the number exists to bound.
+
+// authNamespace is the kind namespace whose operations move the membership view,
+// and so the only namespace whose arrival can change an authorization verdict
+// (DESIGN.md §3.3: authorization is a pure function of actor, op, and the
+// membership snapshot).
+//
+// Derived from a frozen kind rather than spelled out again. local/vocabulary.go
+// is the single declaration of these strings for the reason it gives at length,
+// and a literal "auth" here would be a second copy of a value that can never
+// change and must never be allowed to disagree.
+var authNamespace = KindNamespace(KindAuthGrant)
 
 // BatchResult is the outcome of one ApplyBatch call, counted by what happened
 // to each operation.
@@ -144,15 +156,75 @@ func (w *workspaceImpl) applyBatch(ctx context.Context, envs []oplog.Envelope) (
 		limit = DefaultLimits().MaxOpsPerBatch
 	}
 
+	membership := false
 	for start := 0; start < len(envs); start += limit {
 		end := min(start+limit, len(envs))
-		chunk, err := w.applyChunk(ctx, envs[start:end])
+		chunk, applied, err := w.applyChunk(ctx, envs[start:end])
 		total.add(chunk)
+		membership = membership || applied
 		if err != nil {
 			return total, err
 		}
 	}
+	if membership {
+		w.drainAfterMembership(ctx)
+	}
 	return total, nil
+}
+
+// drainAfterMembership is the liveness half of ROADMAP decision 1.
+//
+// Decision 1 says an unauthorized operation is quarantined, `applied = 0`,
+// "drained when the grant arrives". The authorization half landed with the apply
+// path; the arrival half did not, and nothing called DrainQuarantine at all — so
+// an operation that quarantined for want of a capability stayed quarantined after
+// the capability turned up, until something else happened to drain. This is what
+// makes the sentence true.
+//
+// # Why the condition, and what the condition costs
+//
+// Draining after *every* batch would be correct and would be a cost that
+// docs/gate-a.md §7.4 is precisely the warning about: a per-batch cost that looks
+// flat and is not. The drain scans the whole quarantine backlog and re-authorizes
+// what it finds, so a device catching up on a month of history would rescan the
+// same backlog once per 256-operation batch — quadratic in the backlog, and
+// invisible until somebody has one.
+//
+// So it fires on the condition instead: a batch that *applied* at least one
+// `auth.*` operation. Nothing else can change an authorization verdict, because
+// authorization is a pure function of the operation and the membership view
+// (DESIGN.md §3.3) and `auth.*` is the only vocabulary that moves the view.
+//
+// The condition itself costs one namespace comparison per applied operation —
+// no query, no allocation, and only for operations whose reducer actually ran.
+// A catch-up batch of two hundred ordinary domain operations pays two hundred
+// string compares and nothing else.
+//
+// When it does fire, the drain costs one indexed read of the backlog
+// (`ops_unapplied`, a partial index on `applied = 0`, so proportional to the
+// quarantine and not to the log), one transaction per operation it re-applies,
+// and one extra pass to observe the fixpoint. That is once per batch carrying
+// membership, which for a workspace at rest is once per new device and once per
+// revocation — not once per keystroke.
+//
+// # Why a failure here does not fail the batch
+//
+// The batch has already committed. Returning the drain's error would tell a
+// caller that operations it can see in the database did not apply, and the sync
+// engine reads that error as a reason to end the session — a peer disconnected
+// because *our* backlog would not re-apply. The drain is idempotent and the next
+// membership operation retries it, so it is logged and the batch stands.
+func (w *workspaceImpl) drainAfterMembership(ctx context.Context) {
+	applied, err := w.drainQuarantine(ctx)
+	if err != nil {
+		w.log.Error("a membership operation arrived and the quarantine would not drain",
+			slog.String("err", err.Error()))
+		return
+	}
+	if applied > 0 {
+		w.log.Info("a membership operation released quarantined work",
+			slog.Int("applied", applied))
+	}
 }
 
 // applyChunk applies at most MaxOpsPerBatch operations in one transaction.
@@ -160,8 +232,15 @@ func (w *workspaceImpl) applyBatch(ctx context.Context, envs []oplog.Envelope) (
 // It is the whole point of the file: one BeginTx and one Commit however many
 // operations. Everything else here exists to make that unit behave like the
 // per-operation one.
-func (w *workspaceImpl) applyChunk(ctx context.Context, envs []oplog.Envelope) (BatchResult, error) {
+//
+// The second return value reports whether a membership operation was among the
+// ones that *applied*, which is what [workspaceImpl.drainAfterMembership] keys
+// on. It is returned rather than added to [BatchResult] because BatchResult is
+// an application's view of what happened to its operations, and "the framework
+// now owes itself a drain" is not that.
+func (w *workspaceImpl) applyChunk(ctx context.Context, envs []oplog.Envelope) (BatchResult, bool, error) {
 	var res BatchResult
+	membership := false
 
 	// One clock reading per transaction, as in commit: a batch is one point in
 	// logical time for anything it authors. It authors nothing today — every
@@ -181,6 +260,12 @@ func (w *workspaceImpl) applyChunk(ctx context.Context, envs []oplog.Envelope) (
 				switch out {
 				case Applied:
 					res.Applied++
+					// The drain trigger's condition, evaluated where the answer is
+					// already known. `AlreadyApplied` deliberately does not count:
+					// a grant delivered twice changed the membership view the
+					// first time, and the drain that followed has already had its
+					// look at the backlog.
+					membership = membership || KindNamespace(envs[i].Kind) == authNamespace
 				case AlreadyApplied:
 					res.AlreadyApplied++
 				case Quarantined:
@@ -231,7 +316,7 @@ func (w *workspaceImpl) applyChunk(ctx context.Context, envs []oplog.Envelope) (
 		// The transaction rolled back, so nothing in res landed. Reporting the
 		// counts anyway would tell a caller that operations applied when the
 		// database disagrees.
-		return BatchResult{}, err
+		return BatchResult{}, false, err
 	}
 
 	// One event per topic for the whole batch, published after the commit.
@@ -241,7 +326,7 @@ func (w *workspaceImpl) applyChunk(ctx context.Context, envs []oplog.Envelope) (
 	// that is unusable while it does (DESIGN.md §11.3).
 	w.publish(ctx, coalesceNotices(tx.notices))
 	w.wakeEffects()
-	return res, nil
+	return res, membership, nil
 }
 
 // applyGuarded runs one operation through DESIGN.md §7.4's pipeline inside a

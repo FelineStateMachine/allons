@@ -23,8 +23,10 @@ package sync
 
 import (
 	"context"
+	"time"
 
 	"github.com/FelineStateMachine/allons/local/oplog"
+	"github.com/FelineStateMachine/allons/local/transport"
 )
 
 // Head is how much of one replica's operation sequence a workspace holds.
@@ -100,9 +102,17 @@ type ApplyReport struct {
 //
 // It is an interface because `sync` must not import `local` — `local` imports
 // `sync` (DESIGN.md §2) — but the shape is not an artefact of that constraint.
-// Naming exactly these five operations is what keeps the engine honest: it can
-// read ranges, apply batches, and read heads, and it has no way to write a row,
-// skip the reducer, or decide that an operation it just relayed was fine.
+// Naming exactly these operations is what keeps the engine honest: it can read
+// ranges, apply batches, read heads, ask whether a peer is a member, and keep a
+// strike ledger, and it has no way to write a row, skip the reducer, or decide
+// that an operation it just relayed was fine.
+//
+// The last three arrived at v0.2.0 and each one is a question `sync` cannot
+// answer for itself. Membership is a fact about the operation log; the durable
+// strike ledger is a row in `peer_strikes`. Both were previously either absent
+// or in memory only, and both are here rather than reached for directly because
+// this package must not see SQL — an engine that could write a row could write
+// one the reducers never saw.
 type Log interface {
 	// Descriptor returns what HELLO announces.
 	Descriptor(ctx context.Context) (Descriptor, error)
@@ -148,4 +158,102 @@ type Log interface {
 	// RecordAck stores what a peer told us it holds durably. It feeds "fully
 	// synchronized" in the UI and the compaction floor in DESIGN.md §12.
 	RecordAck(ctx context.Context, peer oplog.ReplicaID, durable []Head) error
+
+	// AdmitPeer asks the replicated membership whether a peer may hold a
+	// session at all (DESIGN.md §9.2).
+	//
+	// It is here rather than in `sync` because the answer is a fact about the
+	// operation log, and this package deliberately cannot read one. What `sync`
+	// does for itself is the half that needs no log — the certificate in HELLO
+	// is decoded, its signature checked against the key it names as issuer, and
+	// its workspace compared with ours, all in negotiate, before this is called.
+	// What that half cannot establish is whether the issuer ever held the
+	// authority it exercised, because that is a question about membership as of
+	// an HLC and membership lives in `local`.
+	//
+	// An error means the store could not be read, and is not the peer's fault:
+	// the session ends on the network budget rather than the semantic one and
+	// nobody is struck. A refusal is a statement about the peer, and carries a
+	// Reason a user can read.
+	AdmitPeer(ctx context.Context, peer PeerIdentity) (Admission, error)
+
+	// LoadPeerStrikes returns the durable half of DESIGN.md §8.4's strike
+	// ledger: what each endpoint has accumulated across sessions, and whether it
+	// is blocked.
+	//
+	// The engine reads this once, at Start, and holds it in memory thereafter.
+	// A ledger that had to be re-read per decision would put a query on the
+	// accept path, which is the path a peer flooding us controls.
+	LoadPeerStrikes(ctx context.Context) ([]PeerStrike, error)
+
+	// SavePeerStrike persists one endpoint's record.
+	//
+	// A record with no strikes, no block and no quarantine means "forget this
+	// endpoint": it is what Engine.Unblock produces, and an implementation is
+	// expected to delete the row rather than store a row that says nothing. The
+	// alternative — a separate Forget method — would be a second way to spell
+	// the same state and therefore a second way for the two to disagree.
+	SavePeerStrike(ctx context.Context, rec PeerStrike) error
+}
+
+// PeerIdentity is what a handshake has established about the far side by the
+// time membership is asked about, and nothing more.
+//
+// The three fields are the three identities DESIGN.md §9.1 keeps apart, and
+// they are kept apart here for the reason §9.1 gives: Replica is proved by the
+// HELLO proof and is what membership is about; Endpoint is where the connection
+// came from and is what a strike or a quarantine is keyed by; Cert is a claim
+// the peer makes about itself, which is worth exactly what its signature and
+// the log say it is.
+type PeerIdentity struct {
+	// Replica is the peer's operation-signing key, proved by the HELLO proof
+	// over the channel binding (DESIGN.md §8.1).
+	Replica oplog.ReplicaID
+	// Endpoint is the transport identity the connection arrived on.
+	Endpoint transport.EndpointID
+	// Cert is the capability the peer presented, verbatim. It has already been
+	// decoded, signature-checked and matched to this workspace by the time this
+	// is handed over; it travels on so the workspace can record or display the
+	// bytes the issuer actually signed rather than a re-encoding of them.
+	Cert []byte
+}
+
+// Admission is the workspace's answer about one peer.
+type Admission struct {
+	// Admitted reports whether the session may proceed.
+	Admitted bool
+	// Role is what the log says the peer holds, for the log line and the peers
+	// panel. Empty when refused, and never an authorization input: an operation
+	// is authorized at its own HLC on the apply path, not by whatever role a
+	// handshake happened to observe.
+	Role string
+	// Reason explains a refusal in words a user can read (DESIGN.md §14.1's
+	// rule that "cannot reach it" and "refused it" must never render the same).
+	Reason string
+}
+
+// PeerStrike is one endpoint's durable misbehaviour record (DESIGN.md §8.4,
+// `peer_strikes`).
+//
+// The per-session count of §8.4's "3 strikes" is deliberately absent. It exists
+// to end a conversation that has gone wrong, and a conversation does not survive
+// a restart, so persisting it would carry a fault forward as if it were an
+// attack. What survives is what is meant to: the across-sessions total, the
+// block it leads to, and the quarantine that is still running.
+type PeerStrike struct {
+	// Endpoint is the transport identity the record is about.
+	Endpoint transport.EndpointID
+	// Strikes is the across-sessions total.
+	Strikes int
+	// Blocked reports that the persistent limit was reached and only a user can
+	// clear it.
+	Blocked bool
+	// QuarantinedUntil is when a strike-limit ejection expires, zero when none
+	// is running.
+	QuarantinedUntil time.Time
+	// LastReason is the §8.4 reason for the most recent strike, for the peers
+	// panel.
+	LastReason string
+	// LastStrikeAt is when it was earned.
+	LastStrikeAt time.Time
 }

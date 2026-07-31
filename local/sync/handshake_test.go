@@ -72,10 +72,15 @@ func testHello(t *testing.T, mutate func(*wire.Hello)) (localHello, *wire.Hello,
 	}
 
 	h := &wire.Hello{
-		WorkspaceID:     [32]byte(desc.WorkspaceID),
-		ReplicaID:       them.replica,
-		ChannelBinding:  them.binding[:],
-		Proof:           helloProof(them.key, them.binding),
+		WorkspaceID:    [32]byte(desc.WorkspaceID),
+		ReplicaID:      them.replica,
+		ChannelBinding: them.binding[:],
+		Proof:          helloProof(them.key, them.binding),
+		// A real capability, because since v0.2.0 a HELLO without one is refused
+		// (checkCapability). Every test below that is about something else needs
+		// this field to be right, which is the point: a peer that cannot show a
+		// capability never reaches the version checks at all.
+		MembershipCert:  testCapability(t, desc.WorkspaceID, them.replica),
 		ProtocolVersion: wire.Version,
 		ProtocolMin:     wire.VersionMin,
 		SchemaVersion:   4,
@@ -93,7 +98,7 @@ func testHello(t *testing.T, mutate func(*wire.Hello)) (localHello, *wire.Hello,
 
 func TestNegotiateAcceptsAMatchingPeer(t *testing.T) {
 	local, remote, _, _ := testHello(t, nil)
-	n, ack := negotiate(local, remote)
+	n, ack, _ := negotiate(local, remote)
 	if !ack.Accepted {
 		t.Fatalf("handshake refused: %s", ack.Reason)
 	}
@@ -117,7 +122,7 @@ func TestNegotiateRefusesAProofThatDoesNotCoverItsBinding(t *testing.T) {
 		h.ChannelBinding = b
 	})
 
-	_, ack := negotiate(local, remote)
+	_, ack, _ := negotiate(local, remote)
 	if ack.Accepted {
 		t.Fatal("a proof over a different binding was accepted")
 	}
@@ -140,7 +145,7 @@ func TestNegotiateRefusesABindingOfTheWrongLength(t *testing.T) {
 		copy(truncated[:], remote.ChannelBinding)
 		remote.Proof = helloProof(them.key, truncated)
 
-		if _, ack := negotiate(local, remote); ack.Accepted {
+		if _, ack, _ := negotiate(local, remote); ack.Accepted {
 			t.Errorf("a %d-byte channel binding was accepted", n)
 		}
 	}
@@ -148,7 +153,7 @@ func TestNegotiateRefusesABindingOfTheWrongLength(t *testing.T) {
 
 func TestNegotiateRefusesAnotherWorkspace(t *testing.T) {
 	local, remote, _, _ := testHello(t, func(h *wire.Hello) { h.WorkspaceID[1] = 0xff })
-	_, ack := negotiate(local, remote)
+	_, ack, _ := negotiate(local, remote)
 	if ack.Accepted || ack.Code != transport.CloseNotAMember {
 		t.Fatalf("accepted=%v code=%d, want a NotAMember refusal", ack.Accepted, ack.Code)
 	}
@@ -163,7 +168,7 @@ func TestNegotiateHardRejectsASchemaHashMismatch(t *testing.T) {
 		hash[0] = 0xaa
 		h.SchemaHash = hash
 	})
-	_, ack := negotiate(local, remote)
+	_, ack, _ := negotiate(local, remote)
 	if ack.Accepted || ack.Code != transport.CloseSchemaHashMismatch {
 		t.Fatalf("accepted=%v code=%d, want a SchemaHashMismatch refusal", ack.Accepted, ack.Code)
 	}
@@ -176,7 +181,7 @@ func TestNegotiateAcceptsANewerSchemaAsDegraded(t *testing.T) {
 		h.SchemaVersion = 9
 		h.SchemaHash = nil
 	})
-	n, ack := negotiate(local, remote)
+	n, ack, _ := negotiate(local, remote)
 	if !ack.Accepted {
 		t.Fatalf("a newer peer must still sync: %s", ack.Reason)
 	}
@@ -191,7 +196,7 @@ func TestNegotiateRefusesOpsFromAnUnreadableSchema(t *testing.T) {
 		h.SchemaVersion = 1
 		h.SchemaHash = nil
 	})
-	n, ack := negotiate(local, remote)
+	n, ack, _ := negotiate(local, remote)
 	if !ack.Accepted {
 		t.Fatalf("we still serve our operations to an old peer: %s", ack.Reason)
 	}
@@ -203,14 +208,14 @@ func TestNegotiateRefusesOpsFromAnUnreadableSchema(t *testing.T) {
 func TestNegotiateReportsWhichSideMustUpgrade(t *testing.T) {
 	t.Run("remote is too old", func(t *testing.T) {
 		local, remote, _, _ := testHello(t, func(h *wire.Hello) { h.ProtocolVersion = wire.VersionMin - 1 })
-		_, ack := negotiate(local, remote)
+		_, ack, _ := negotiate(local, remote)
 		if ack.Accepted || ack.Code != transport.CloseUpgradeRequiredRemote {
 			t.Fatalf("accepted=%v code=%d", ack.Accepted, ack.Code)
 		}
 	})
 	t.Run("we are too old", func(t *testing.T) {
 		local, remote, _, _ := testHello(t, func(h *wire.Hello) { h.ProtocolMin = wire.Version + 1 })
-		_, ack := negotiate(local, remote)
+		_, ack, _ := negotiate(local, remote)
 		if ack.Accepted || ack.Code != transport.CloseUpgradeRequiredLocal {
 			t.Fatalf("accepted=%v code=%d", ack.Accepted, ack.Code)
 		}
@@ -222,7 +227,7 @@ func TestNegotiateReportsWhichSideMustUpgrade(t *testing.T) {
 // only works if this build refuses one instead of guessing.
 func TestNegotiateRefusesAnUnknownReplicaClass(t *testing.T) {
 	local, remote, _, _ := testHello(t, func(h *wire.Hello) { h.ReplicaClass = "leaf" })
-	_, ack := negotiate(local, remote)
+	_, ack, _ := negotiate(local, remote)
 	if ack.Accepted {
 		t.Fatal("a replica class this version cannot serve was accepted")
 	}
