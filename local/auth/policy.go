@@ -564,15 +564,56 @@ func authorizeEnroll(p Policy, op oplog.Header, e Enroll, m MembershipView) Deci
 	// overuse." Quarantine rather than forbid, because two devices redeeming
 	// the same link across a partition is the case DESIGN says is
 	// unresolvable, and the loser of that race did nothing wrong.
+	//
+	// # The word that carries the property is "converges"
+	//
+	// The cap admits the first `max_uses` enrollments in §9.3's (HLC, op_id)
+	// order and quarantines the rest. That is a function of the record set and
+	// of nothing else — which is what a rule in this package has to be — and it
+	// is deliberately *not* a function of the order the records arrived in.
+	//
+	// The distinction is the whole bug this replaced. Counting the enrollments
+	// this replica has admitted is a partial count: a replica that authored its
+	// own enrollment first counts none below it and admits itself, and the
+	// earlier enrollment it has not yet seen would have displaced it. Reaching
+	// that verdict once and never revisiting it left two replicas at a fixed
+	// point disagreeing about who is a member, because a quarantine is
+	// re-examined by the drain and an *admission* is not.
+	//
+	// So this decision is only half of the mechanism, and the other half is in
+	// local/reevaluate.go: an arriving enrollment that displaces an
+	// already-admitted one triggers §9.4's re-evaluation pass, which asks this
+	// same question again and un-applies the loser. This function answers over
+	// whatever record set it is given; the pass is what guarantees the set it is
+	// asked about eventually holds every enrollment against the invitation.
 	if inv.MaxUses > 0 {
-		if used := lookup.EnrollmentsBefore(e.InviteID, op.HLC); used >= int(inv.MaxUses) {
-			return quarantine("invitation %s has been redeemed %d times and allows %d",
-				e.InviteID, used, inv.MaxUses)
+		if used := enrollmentsPreceding(m, lookup, e.InviteID, op); used >= int(inv.MaxUses) {
+			return quarantine("invitation %s has been redeemed %d times below this enrollment "+
+				"in (hlc, op_id) order and allows %d", e.InviteID, used, inv.MaxUses)
 		}
 	}
 
 	a := Actor{UserID: e.UserID, ReplicaID: e.ReplicaID, Role: inv.Role, Workspace: op.WorkspaceID}
 	return decide(p, a, op, m)
+}
+
+// enrollmentsPreceding counts the enrollments the cap has already spent: those
+// this replica has admitted against the invitation that sort below this one in
+// §9.3's (HLC, op_id) order.
+//
+// The fallback is the reason [EnrollmentOrder] is optional. A view that answers
+// only [InviteLookup.EnrollmentsBefore] orders by HLC alone, which is a total
+// order everywhere except on an exact tie — so it admits both halves of a tie
+// where a view that can see op ids admits one. Both are convergent, since both
+// are functions of the record set; the weaker one spends an extra seat on the
+// case ROADMAP decision 6 calls concurrent, which is the case §9.5 already says
+// the cap cannot prevent. Silently ordering by something else, or refusing to
+// answer at all, would not be.
+func enrollmentsPreceding(m MembershipView, lookup InviteLookup, id InviteID, op oplog.Header) int {
+	if o, ok := m.(EnrollmentOrder); ok {
+		return o.EnrollmentsPreceding(id, op.HLC, op.OpID)
+	}
+	return lookup.EnrollmentsBefore(id, op.HLC)
 }
 
 // authorizeRotate handles `auth.rotate`.

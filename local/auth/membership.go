@@ -199,7 +199,37 @@ type InviteLookup interface {
 	// it *once they have observed* that many". The count is deliberately of
 	// what *this* replica has seen — a partitioned peer will see fewer, and
 	// the honest number is the one we have.
+	//
+	// It cannot separate two enrollments that share an HLC, which is why
+	// [EnrollmentOrder] exists. A view that implements only this one is not
+	// wrong; it is one that admits both halves of an exact tie.
 	EnrollmentsBefore(InviteID, HLC) int
+}
+
+// EnrollmentOrder is an optional third face of a [MembershipView]: the same
+// count [InviteLookup.EnrollmentsBefore] gives, taken over §9.3's total order
+// rather than over the HLC alone.
+//
+// It is a separate interface rather than an eighth method on [InviteLookup]
+// because adding a method to a published interface silently unimplements it:
+// the enrollment path reaches the lookup through a type assertion, and a view
+// that stopped satisfying it would quarantine every enrollment in the workspace
+// while reporting only that the invitation could not be resolved.
+//
+// # Why the ordering has to be total
+//
+// §9.5's cap is enforced by counting the enrollments that come *before* this
+// one, and "before" has to be a total order or the count is not a function of
+// the record set. Two enrollments at one HLC each count zero predecessors and
+// each are admitted, on every replica — which converges, but spends a one-use
+// invitation twice on a tie that (HLC, op_id) can separate perfectly well. The
+// order is the one §9.3 rule 2 already uses ([later]); there is deliberately not
+// a second one.
+type EnrollmentOrder interface {
+	// EnrollmentsPreceding counts the enrollments against that invitation this
+	// replica has admitted that sort below (hlc, op) — the operation's own
+	// record, if it has one, is never counted.
+	EnrollmentsPreceding(id InviteID, hlc HLC, op OpID) int
 }
 
 // ── the pure rules ──────────────────────────────────────────────────────────
@@ -315,11 +345,22 @@ func confersRole(r Record) bool {
 // later orders two records by (HLC, op_id): the HLC first because that is what
 // DESIGN.md §7.2's clock exists to provide, and the op id second because two
 // operations can share an HLC and a tie in a convergence rule is a divergence.
-func later(a, b Record) bool {
-	if a.HLC != b.HLC {
-		return a.HLC > b.HLC
+func later(a, b Record) bool { return Precedes(b.HLC, b.OpID, a.HLC, a.OpID) }
+
+// Precedes is [later] over the two fields it reads, for the callers that hold an
+// operation's (HLC, op_id) and not a [Record] — §9.5's usage cap counts rows in
+// a table, and the durable view above this package cannot build a Record for
+// each one just to compare two of its fields.
+//
+// It is exported so that the one ordering has one definition. A second
+// implementation of "which of these two operations came first" is a second
+// answer for two replicas to disagree about, and this is the comparison §9.3
+// rule 2, §9.6's chain tie-break and the enrollment cap all rest on.
+func Precedes(hlc HLC, op OpID, otherHLC HLC, otherOp OpID) bool {
+	if hlc != otherHLC {
+		return hlc < otherHLC
 	}
-	return string(a.OpID[:]) > string(b.OpID[:])
+	return string(op[:]) < string(otherOp[:])
 }
 
 // revocation is the newest revocation in force against a subject at an HLC.
@@ -625,6 +666,17 @@ func (s *Snapshot) EnrollmentsBefore(id InviteID, at HLC) int {
 	n := 0
 	for _, r := range s.records {
 		if r.Kind == KindEnroll && r.InviteID == id && r.HLC < at {
+			n++
+		}
+	}
+	return n
+}
+
+// EnrollmentsPreceding implements [EnrollmentOrder].
+func (s *Snapshot) EnrollmentsPreceding(id InviteID, at HLC, op OpID) int {
+	n := 0
+	for _, r := range s.records {
+		if r.Kind == KindEnroll && r.InviteID == id && Precedes(r.HLC, r.OpID, at, op) {
 			n++
 		}
 	}

@@ -83,6 +83,7 @@ func commands() []*command {
 		{Name: "explain", Summary: "the correlation chain for a request id or an op id", Run: cmdExplain},
 		{Name: "pair", Summary: "check a pairing offer: what it grants, when it expires, whether the device answers", Run: cmdPair},
 		{Name: "invite", Summary: "mint an invitation for a stopped replica and print the URL", Run: cmdInvite},
+		{Name: "join", Summary: "redeem an invitation into a stopped replica that holds the workspace", Run: cmdJoin},
 		{Name: "version", Summary: "print the version", Run: cmdVersion},
 	}
 	return append(cmds, stubs()...)

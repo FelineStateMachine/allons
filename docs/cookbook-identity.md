@@ -195,16 +195,21 @@ redeemed, which is exactly the property that makes it safe to show one.
 
 ```go
 func cookbookRevoke(ctx context.Context, ws *local.Workspace, device local.ReplicaID) error {
-	return ws.RevokeDevice(ctx, device, "laptop stolen")
+	return ws.RevokeDevice(ctx, device, 0, "laptop stolen")
 }
 ```
 
 The reason is prose for the audit record and is never interpreted.
 
-It takes effect **from this transaction's HLC**, so it invalidates nothing the
-device already authored. Everything the device writes at or after that HLC is
-refused by every replica, including by the revoked device itself once the
-revocation reaches it.
+The third argument is the HLC the revocation is effective from, and **zero means
+this transaction's HLC** — so the call above invalidates nothing the device
+already authored. Everything the device writes at or after that HLC is refused by
+every replica, including by the revoked device itself once the revocation reaches
+it.
+
+Passing an HLC in the *past* is DESIGN.md §9.4's stolen laptop, and it is the one
+case where a revocation reaches work that has already applied. See
+[Retroactive re-evaluation](#retroactive-re-evaluation).
 
 ### Revocation is not retirement
 
@@ -234,8 +239,11 @@ a re-evaluation pass: it marks the subject's operations at or above that HLC
 replaying what remains. The result is the state a replica that never received
 those operations would hold.
 
-It runs by itself. There is nothing to call. What there *is* to read is the
-honest limitation:
+It runs by itself once the revocation applies. What you call to *cause* it is
+`RevokeDevice` with an effective HLC in the past — the parameter exists for this
+scenario and for no other, and a zero there means "from now", which reaches
+nothing already applied. What there *is* to read afterwards is the honest
+limitation:
 
 <!-- verify source localtest/cookbook_identity_test.go -->
 
@@ -299,16 +307,6 @@ the database, dial the address in the invitation, replicate, and then enroll —
 **does not exist**. Every example on this page therefore redeems an invitation on
 a device that already holds a copy of the workspace, which is what the second
 walkthrough test demonstrates by name.
-
-### §9.4's retroactive revocation is unreachable from the public API
-
-The mechanism is complete and tested. The *trigger* is not reachable:
-`RevokeDevice` takes no HLC, so every revocation this API can issue is effective
-from its own transaction and reaches nothing in the past. The stolen laptop is
-therefore a scenario the framework handles when the revocation arrives from
-somewhere else, and one you cannot cause from an application. DESIGN.md §3.1
-spells the signature without an HLC in it, so widening it is a design change
-rather than a fix.
 
 ### `invites` does not replicate
 

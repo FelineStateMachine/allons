@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/FelineStateMachine/allons/local/auth"
@@ -110,6 +111,37 @@ func (l *syncLog) capability(ctx context.Context) ([]byte, error) {
 		return nil, nil
 	case err != nil:
 		return nil, fmt.Errorf("local: read this replica's capability: %w", err)
+	}
+
+	// Send it only if it is one.
+	//
+	// `members.cert` does not always hold a certificate. An enrollment stores
+	// the *invitation* there (local/auth_reduce.go), deliberately, because an
+	// audit answering "who let this device in" needs the checkable bytes and not
+	// just the invite_id beside them. An invitation is not an auth.Cert and does
+	// not decode as one — their field 2 differs, 16 bytes against 32 — so
+	// presenting it makes the peer's checkCapability fail to decode, which is
+	// StrikeMalformedFrame.
+	//
+	// That is worse than useless: the engine redials, §8.4's persistent limit is
+	// reached, and the block becomes durable and clearable only by a person.
+	// Enrolling would make this device permanently unreachable by the very peer
+	// that invited it, and it would do so on that peer's ledger. A device that
+	// has not enrolled sends nothing and is merely refused, so enrolling would
+	// leave it strictly worse off than doing nothing at all.
+	//
+	// Sending nothing is the honest answer: this replica has no certificate that
+	// names it as subject, because nothing mints one (ROADMAP, "Hello.MembershipCert
+	// proves less than §9.2 asks"). It is refused as a non-member, in words,
+	// costing no strike — which is what an absent capability already means here.
+	if len(cert) > 0 {
+		if _, err := auth.UnmarshalCert(cert); err != nil {
+			l.ws.app.log.Debug("not presenting a membership capability: the stored bytes are not a certificate",
+				slog.String("workspace", l.ws.id.Short()),
+				slog.String("replica", ReplicaID(l.ws.replicaID).Short()),
+				slog.String("err", err.Error()))
+			return nil, nil
+		}
 	}
 	return cert, nil
 }

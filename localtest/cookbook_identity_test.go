@@ -128,7 +128,7 @@ func cookbookRedeem(ctx context.Context, ws *local.Workspace, url string) error 
 // device already authored. Back-dating it — §9.4's stolen laptop — is not
 // reachable from this signature; see the cookbook's "What this cannot do".
 func cookbookRevoke(ctx context.Context, ws *local.Workspace, device local.ReplicaID) error {
-	return ws.RevokeDevice(ctx, device, "laptop stolen")
+	return ws.RevokeDevice(ctx, device, 0, "laptop stolen")
 }
 
 // cookbookRetire records that a device has left for good (DESIGN.md §12.2).

@@ -363,9 +363,10 @@
         the subject wrote before it is affected</span>{{end}}</td></tr>
   {{end}}
 </table>
-<p class="note">Workspace.RevokeDevice takes no HLC, so at v0.2.0 every revocation this
-  application can issue is effective from its own transaction. §9.4's stolen laptop — an
-  effective_hlc in the past — is reachable only by an operation authored elsewhere.</p>
+<p class="note">A revocation marked <em>retroactive</em> reaches back before the operation
+  that ordered it — §9.4's stolen laptop. Every operation the subject authored at or after
+  its effective HLC is un-applied and the affected entities are recomputed from the log,
+  bounded by the current epoch. Work authored <em>before</em> it is untouched.</p>
 {{end}}
 {{template "governance" .}}
 {{end}}

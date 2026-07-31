@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 
+	"github.com/FelineStateMachine/allons/local/auth"
 	"github.com/FelineStateMachine/allons/local/diag"
 	"github.com/FelineStateMachine/allons/local/events"
 )
@@ -61,6 +62,39 @@ func (a *App) CreateWorkspace(ctx context.Context, name string) (*Workspace, err
 // the user is looking at rather than to how many workspaces they belong to.
 func (a *App) OpenWorkspace(ctx context.Context, id WorkspaceID) (*Workspace, error) {
 	return a.impl.openWorkspace(ctx, id)
+}
+
+// JoinWorkspace redeems an invitation (DESIGN.md §3.1, §9.5).
+//
+// It validates the invitation from its own bytes — the admin's signature, the
+// derivation of the id, the delegation rule, the secret half, and expiry — and
+// then redeems it into the workspace it names. Redeeming is [Workspace.Enroll]:
+// an `auth.enroll` signed by this device's replica key and by the invitation's
+// private key, which is §9.5's mechanism and needs no admin online. When it
+// returns without error this device holds the workspace and is a member of it,
+// at the role the invitation confers.
+//
+// Joining twice emits nothing the second time. A device that already holds a
+// capability in the workspace gets the workspace back unchanged: a re-join is
+// not a role change — that is [Workspace.Grant] — and a second redemption would
+// spend another of §9.5's advisory uses for nothing.
+//
+// # What it cannot do
+//
+// It cannot obtain a workspace this device does not already hold. For that case
+// it returns [ErrNoSnapshotJoin], having created nothing on disk. The cycle that
+// makes it impossible is set out in local/join.go; the short form is that the
+// enrollment cannot even be *authored* into an empty log, because the issuing
+// admin holds no capability there, and the log cannot be fetched, because the
+// session that would carry it is refused to a device that is not yet a member.
+// DESIGN.md §18 phase 4's snapshot-first join is the mechanism that breaks it
+// and it is not in this build.
+//
+// It also does not dial the address the invitation carries, and that is a
+// decision rather than an omission — see local/join.go's joinWorkspace for the
+// defect it is avoiding.
+func (a *App) JoinWorkspace(ctx context.Context, invite auth.Invite) (*Workspace, error) {
+	return a.impl.joinWorkspace(ctx, invite)
 }
 
 // LeaveWorkspace closes the workspace and unlinks its database file.

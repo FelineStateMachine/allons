@@ -1,10 +1,13 @@
 package auth
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/FelineStateMachine/allons/local/oplog"
 )
 
 // mintInvite builds an invitation from an admin whose certificate is signed by
@@ -305,5 +308,69 @@ func TestMaxUsesIsEnforcedAgainstWhatHasBeenObserved(t *testing.T) {
 	}
 	if !strings.Contains(d.Reason, "redeemed") {
 		t.Fatalf("reason %q does not name the cap", d.Reason)
+	}
+}
+
+// The cap is a function of the record set, which is what makes it converge.
+//
+// Two devices redeem one seat concurrently — ROADMAP decision 6's concurrent,
+// the same HLC — and the answer must not depend on which enrollment the replica
+// happened to see first. Both directions are asked here because they fail in
+// opposite ways: a rule that ordered by arrival admits whichever came first, and
+// a rule that ordered by HLC alone admits both.
+func TestTheUsageCapSeparatesTwoEnrollmentsAtOneHLC(t *testing.T) {
+	_, admin := testKey(1)
+	_, a := testKey(6)
+	_, b := testKey(7)
+	inv, _ := mintInvite(t, RoleEditor, 5_000, 1)
+
+	// Which of the two keys produces the lower op id is a property of the test
+	// headers; the claim is that the lower one wins, so the comparison that says
+	// which is which is spelled here rather than taken from [Precedes]. A test
+	// that asked the function under test which answer to expect would agree with
+	// it however it was written, including backwards.
+	lowH, highH := testHeader(KindEnroll, a, 1, 1_000), testHeader(KindEnroll, b, 1, 1_000)
+	low, high := a, b
+	if bytes.Compare(lowH.OpID[:], highH.OpID[:]) > 0 {
+		lowH, highH = highH, lowH
+		low, high = high, low
+	}
+
+	seen := func(h oplog.Header, joiner SubjectKey) *Snapshot {
+		return NewSnapshot(0,
+			genesisRec(1, admin, 10),
+			EnrollRecord(h, Enroll{InviteID: inv.ID, ReplicaID: joiner}, inv),
+		).WithInvites(inv)
+	}
+
+	if d := Authorize(nil, lowH, enrollWith(t, inv, low, testUser(3)), seen(highH, high)); d.Disposition != Admit {
+		t.Errorf("the earlier enrollment got %s where the later one had already been observed — "+
+			"the cap counted an arrival rather than a predecessor", d)
+	}
+	if d := Authorize(nil, highH, enrollWith(t, inv, high, testUser(4)), seen(lowH, low)); d.Disposition != Quarantine {
+		t.Errorf("the later enrollment got %s where the earlier one had been observed, want "+
+			"quarantine — two enrollments at one HLC both took the one seat", d)
+	}
+}
+
+// An enrollment does not spend the invitation against itself.
+//
+// §9.4's pass re-asks this question about operations that have already applied,
+// so the record of the enrollment being judged is in the record set when it is
+// judged. Counting it would make every admitted enrollment displace itself the
+// first time anything re-examined it, which is a workspace that empties out.
+func TestAnEnrollmentDoesNotCountItselfAgainstTheCap(t *testing.T) {
+	_, admin := testKey(1)
+	_, joiner := testKey(6)
+	inv, _ := mintInvite(t, RoleEditor, 5_000, 1)
+
+	h := testHeader(KindEnroll, joiner, 1, 1_000)
+	m := NewSnapshot(0,
+		genesisRec(1, admin, 10),
+		EnrollRecord(h, Enroll{InviteID: inv.ID, ReplicaID: joiner}, inv),
+	).WithInvites(inv)
+
+	if d := Authorize(nil, h, enrollWith(t, inv, joiner, testUser(3)), m); d.Disposition != Admit {
+		t.Fatalf("re-asked about an enrollment already recorded: got %s, want admit", d)
 	}
 }

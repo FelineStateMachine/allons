@@ -112,7 +112,7 @@ func TestMembersPanelShowsARevocationRatherThanAnAbsence(t *testing.T) {
 	if err := h.ws.Grant(ctx, subject, auth.RoleEditor); err != nil {
 		t.Fatalf("grant editor: %v", err)
 	}
-	if err := h.ws.RevokeDevice(ctx, subject, "laptop stolen"); err != nil {
+	if err := h.ws.RevokeDevice(ctx, subject, 0, "laptop stolen"); err != nil {
 		t.Fatalf("revoke: %v", err)
 	}
 
@@ -132,10 +132,14 @@ func TestMembersPanelShowsARevocationRatherThanAnAbsence(t *testing.T) {
 		if r.Effective == 0 {
 			t.Error("the revocation has no effective HLC, so its reach is unstated")
 		}
+		// This revocation was issued with a zero effective HLC, which means
+		// "from this transaction" — so it reaches back over nothing and the
+		// panel must not dress it up as §9.4's stolen laptop. The retroactive
+		// case has its own coverage; what is asserted here is that the flag
+		// tracks the revocation's actual reach rather than being decorative.
 		if r.Retroactive {
-			t.Error("the revocation is reported as retroactive. Workspace.RevokeDevice " +
-				"takes no HLC, so at v0.2.0 it cannot reach back — reporting otherwise " +
-				"would claim §9.4's stolen laptop works from the public API")
+			t.Error("a revocation effective from its own transaction is reported as " +
+				"retroactive, so the flag is not measuring reach")
 		}
 		if r.WasInvite {
 			t.Error("a revoked device is reported as a revoked invitation")

@@ -89,26 +89,57 @@ func (w *Workspace) Grant(ctx context.Context, subject ReplicaID, role auth.Role
 	})
 }
 
-// RevokeDevice withdraws a device's authority (DESIGN.md §3.1, §9.2's
-// `auth.revoke`). The reason is prose for the audit record and is never
-// interpreted.
+// RevokeDevice withdraws a device's authority from `effective` onward
+// (DESIGN.md §3.1, §9.2's `auth.revoke`). The reason is prose for the audit
+// record and is never interpreted.
 //
-// It takes effect from this transaction's HLC, which means it invalidates
-// nothing the device already authored. DESIGN.md §9.4's stolen laptop wants the
-// other thing — an `effective_hlc` in the past, so that everything the thief
-// wrote after the theft is re-evaluated and quarantined — and the whole
-// mechanism for that exists (local/reevaluate.go) with no way to ask for it
-// here, because §3.1 spells this signature with no HLC in it. Adding a parameter
-// to a signature DESIGN fixes is not this unit's to do; it is reported.
-func (w *Workspace) RevokeDevice(ctx context.Context, subject ReplicaID, reason string) error {
+// # The HLC, and why the signature has one
+//
+// DESIGN.md §3.1 prints `RevokeDevice(ctx, subject, reason)`, and that signature
+// can only revoke from now: it invalidates nothing the device already authored.
+// §9.4's stolen laptop is the other thing — "the admin revokes at T+1h with
+// `effective_hlc = T`" — and the whole mechanism for it exists
+// (local/reevaluate.go) with no way to ask for it. A phase whose exit criterion
+// is the stolen laptop cannot be met by an engine whose only public revocation
+// starts at the present moment, so the parameter is here and the departure from
+// §3.1 is deliberate, authorised, and confined to this one call.
+//
+// A zero `effective` means this transaction's HLC, which is what the three-
+// argument form did and is what the ordinary case wants. It is a sentinel rather
+// than a real reading and it costs nothing to spend, because a revocation
+// effective at HLC 0 is a revocation that undoes nothing: §9.3 rule 1 lets any
+// grant authored *after* the effective HLC re-admit the subject, every real
+// grant is authored above zero, so the value it displaces is the one value of
+// the parameter that could never have an effect. There is no other way to spell
+// "now" from outside — the transaction's clock reading is not visible until
+// there is a transaction.
+//
+// # What a past HLC costs
+//
+// Everything the subject authored at or above it is re-examined and un-applied,
+// and the write model is recomputed from the log that remains
+// (local/reevaluate.go). That is a replay of the epoch, and on a workspace whose
+// log has been compacted it is a refusal and a diagnostic rather than a repair —
+// see [Workspace.UnrecoverableRevocations]. Both are §9.4's, not this call's,
+// and neither is a reason for the parameter to be missing.
+//
+// A future `effective` is accepted and is not a scheduled revocation: nothing
+// re-runs the pass when the clock reaches it, so it withdraws authority from
+// operations authored above it as they arrive and undoes nothing that is already
+// applied. DESIGN describes no scheduling and this invents none.
+func (w *Workspace) RevokeDevice(ctx context.Context, subject ReplicaID, effective HLC, reason string) error {
 	if len(reason) > auth.MaxReason {
 		return fmt.Errorf("local: the revocation reason is %d bytes, over the %d-byte limit",
 			len(reason), auth.MaxReason)
 	}
 	return w.impl.commit(ctx, func(tx *Tx) error {
+		from := effective
+		if from == 0 {
+			from = tx.hlc
+		}
 		v := auth.Revoke{
 			Subject:   auth.SubjectKey(subject),
-			Effective: auth.HLC(tx.hlc),
+			Effective: auth.HLC(from),
 			Reason:    reason,
 		}
 		return tx.emitMembership(KindAuthRevoke, v.Marshal())

@@ -1,10 +1,13 @@
 package local
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
 	"database/sql"
 	"encoding/binary"
 	"testing"
+	"time"
 
 	"github.com/FelineStateMachine/allons/local/auth"
 	"github.com/FelineStateMachine/allons/local/oplog"
@@ -120,6 +123,39 @@ func itemRow(t *testing.T, ws *Workspace, id ID) (label string, hits int64, foun
 		t.Fatal(err)
 	}
 	return label, hits, true
+}
+
+// opApplied reports whether one operation is applied, and whether it is held at
+// all. The two are different answers — retained-and-unapplied is what §9.4 asks
+// for and dropped is what it forbids — so a bool would hide the failure.
+func opApplied(t *testing.T, ws *Workspace, id OpID) (applied, held bool) {
+	t.Helper()
+	var flag int
+	err := ws.Read().QueryRowContext(context.Background(),
+		`SELECT applied FROM ops WHERE workspace_id = ? AND op_id = ?`, ws.ID(), id).Scan(&flag)
+	switch {
+	case err == sql.ErrNoRows:
+		return false, false
+	case err != nil:
+		t.Fatal(err)
+	}
+	return flag == 1, true
+}
+
+// counterRow reads what the `counters` table holds for one replica, which is the
+// write model the recompute has to rebuild.
+func counterRow(t *testing.T, ws *Workspace, replica ReplicaID) (pos int64, found bool) {
+	t.Helper()
+	err := ws.Read().QueryRowContext(context.Background(),
+		`SELECT pos FROM counters WHERE workspace_id = ? AND replica_id = ?`,
+		ws.ID(), replica[:]).Scan(&pos)
+	switch {
+	case err == sql.ErrNoRows:
+		return 0, false
+	case err != nil:
+		t.Fatal(err)
+	}
+	return pos, true
 }
 
 // revoke has the workspace's owner revoke a key from an effective HLC, through
@@ -391,6 +427,312 @@ func TestARegrantedDeviceKeepsItsOperations(t *testing.T) {
 	revoke(t, ws, ReplicaID(device.pub), HLC(PackHLC(cut, 0)), "again")
 	if _, _, found := itemRow(t, ws, id); !found {
 		t.Error("a revocation un-applied work that a later grant re-authorized")
+	}
+}
+
+// The back-dated revocation, from the public API rather than from a hand-built
+// payload — which is the whole of phase 5's exit criterion. Every other test in
+// this file emits the operation directly, so all of them would keep passing on a
+// build where §9.4's pass was unreachable by an application.
+func TestRevokeDeviceReachesBackWhenItIsGivenAnHLC(t *testing.T) {
+	ctx := context.Background()
+	_, ws := itemTestApp(t)
+
+	thief := newStranger(t)
+	admitReplica(t, ws, ReplicaID(thief.pub))
+
+	honest, stolen := NewID(), NewID()
+	theft := wallNow(ws) + 1_000
+	if got, _ := ws.Apply(ctx, thief.item(t, ws, 1, theft-10, honest, 1, "before")); got != Applied {
+		t.Fatal("the operation authored before the theft did not apply")
+	}
+	if got, _ := ws.Apply(ctx, thief.item(t, ws, 2, theft+10, stolen, 1, "after")); got != Applied {
+		t.Fatal("the operation authored after the theft did not apply")
+	}
+
+	if err := ws.RevokeDevice(ctx, ReplicaID(thief.pub), HLC(PackHLC(theft, 0)),
+		"stolen at the airport"); err != nil {
+		t.Fatalf("revoke as of the theft: %v", err)
+	}
+
+	if _, _, found := itemRow(t, ws, honest); !found {
+		t.Error("the work authored before the effective HLC was un-applied — a back-dated " +
+			"revocation reaches what it says it reaches and no further")
+	}
+	if _, _, found := itemRow(t, ws, stolen); found {
+		t.Error("the work authored after the effective HLC survived, so the API passed the " +
+			"HLC on and §9.4's pass did not run, or the HLC did not reach the payload")
+	}
+
+	// The record carries the reach that was asked for, and not this transaction's
+	// reading — which is the difference the parameter exists to make.
+	var effective int64
+	if err := ws.Read().QueryRowContext(ctx,
+		`SELECT effective_hlc FROM revocations WHERE workspace_id = ? AND replica_id = ?`,
+		ws.ID(), thief.pub[:]).Scan(&effective); err != nil {
+		t.Fatal(err)
+	}
+	if HLC(effective) != PackHLC(theft, 0) {
+		t.Errorf("effective_hlc = %d, want %d — the revocation was recorded from now",
+			effective, PackHLC(theft, 0))
+	}
+}
+
+// The sentinel: a zero HLC is this transaction's reading, which is what the
+// three-argument form DESIGN.md §3.1 prints did and what the ordinary case
+// wants. A revocation that reached back by accident would un-apply the subject's
+// whole history the first time an application forgot the parameter.
+func TestRevokeDeviceFromZeroTakesEffectNowAndUnappliesNothing(t *testing.T) {
+	ctx := context.Background()
+	_, ws := itemTestApp(t)
+
+	device := newStranger(t)
+	admitReplica(t, ws, ReplicaID(device.pub))
+
+	id := NewID()
+	if got, _ := ws.Apply(ctx, device.item(t, ws, 1, wallNow(ws)-10, id, 2, "theirs")); got != Applied {
+		t.Fatal("the operation did not apply")
+	}
+
+	if err := ws.RevokeDevice(ctx, ReplicaID(device.pub), 0, "left the company"); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+
+	if label, hits, found := itemRow(t, ws, id); !found || label != "theirs" || hits != 2 {
+		t.Errorf("the entity is %q/%d found=%v — a revocation with no HLC reached backwards",
+			label, hits, found)
+	}
+	if role, ok := memberRole(t, ws, ReplicaID(device.pub)); ok {
+		t.Errorf("the revoked device still holds %s from now on", role)
+	}
+}
+
+// ── §9.5's cap: the arrival that takes a seat back ──────────────────────────
+
+// The second trigger of §9.4's pass, and the bug it fixes.
+//
+// A device that redeems a single-use invitation in its own partition admits its
+// own enrollment: it has observed no other, so nothing precedes it. When the
+// *earlier* redemption arrives it takes the one seat, and this is the replica
+// where that has to un-apply something — everywhere else the loser was never
+// admitted in the first place. Without the pass this replica sat at a fixed
+// point holding two members against a cap of one, and no delivery would ever
+// change it, because nothing re-examines an operation that applied.
+func TestAnEarlierEnrollmentDisplacesOneAlreadyAdmitted(t *testing.T) {
+	ctx := context.Background()
+	devs := devices(t, 3)
+	owner, first, second := devs[0], devs[1], devs[2]
+
+	inv, err := owner.Invite(ctx, auth.InviteOptions{
+		Role: auth.RoleEditor, Expires: time.Hour, MaxUses: 1,
+	})
+	if err != nil {
+		t.Fatalf("mint a single-use invitation: %v", err)
+	}
+
+	// Both redeem, each having seen nothing of the other. `devices` gives the
+	// second device the later clock, so the first redemption is the earlier one
+	// in (HLC, op_id) order however this run schedules them.
+	if err := first.Enroll(ctx, inv); err != nil {
+		t.Fatalf("the first redemption: %v", err)
+	}
+	if err := second.Enroll(ctx, inv); err != nil {
+		t.Fatalf("the second redemption, in its own partition: %v", err)
+	}
+	if role, ok := memberRole(t, second, second.impl.replicaID); !ok || role != auth.RoleEditor {
+		t.Fatalf("the second device admitted its own enrollment as (%s, %v), want editor — "+
+			"the premise of this test is that a partitioned replica admits itself", role, ok)
+	}
+
+	// And it goes to work on the strength of a capability it is about to lose.
+	work := emitInc(t, second, 5)
+
+	if got := deliver(t, first, lastOpOfKind(t, first, KindAuthEnroll), second); got != Applied {
+		t.Fatalf("the earlier redemption applied as %v at the losing replica, want Applied", got)
+	}
+
+	// The seat is the earlier redemption's, on the replica that had given it away.
+	if role, ok := memberRole(t, second, first.impl.replicaID); !ok || role != auth.RoleEditor {
+		t.Errorf("the earlier redemption holds (%s, %v) here, want the editor it redeemed", role, ok)
+	}
+	if role, ok := memberRole(t, second, second.impl.replicaID); ok {
+		t.Errorf("this replica still holds %s against max_uses = 1, and the earlier enrollment "+
+			"is admitted too — the cap counted, and nobody gave the seat back", role)
+	}
+
+	// Retained, not deleted: §9.4's "quarantined, retained for audit" is what
+	// makes this repairable if the earlier enrollment is itself ever undone.
+	if applied, held := opApplied(t, second, lastOpOfKind(t, second, KindAuthEnroll)); !held || applied {
+		t.Errorf("the displaced enrollment is held=%v applied=%v, want retained and unapplied",
+			held, applied)
+	}
+
+	// The work it authored while it believed it was a member goes with it, and
+	// the write model is recomputed rather than left holding the rows.
+	if applied, _ := opApplied(t, second, work); applied {
+		t.Error("the displaced device's own operation is still applied, so its capability was " +
+			"withdrawn and its work was not")
+	}
+	if pos, found := counterRow(t, second, second.impl.replicaID); found {
+		t.Errorf("the displaced device's counter still reads %d — the write model was not "+
+			"recomputed from the log that remains", pos)
+	}
+
+	// And the drain does not hand it back. The count it fails is a function of
+	// the records, so it gets the same answer every time it is asked.
+	if n, err := second.DrainQuarantine(ctx); err != nil || n != 0 {
+		t.Errorf("the drain applied %d operations (err %v), want 0 — an enrollment beyond the "+
+			"cap that drains is a cap that depends on how often the drain runs", n, err)
+	}
+	if role, ok := memberRole(t, second, second.impl.replicaID); ok {
+		t.Errorf("the drain re-admitted the displaced device as %s", role)
+	}
+}
+
+// The tie, against the durable view rather than against auth.Snapshot.
+//
+// Two devices redeem one seat in the same millisecond — ROADMAP decision 6's
+// definition of concurrent, and the only case the HLC cannot separate on its
+// own. The op id decides it, and it decides it the same way whichever
+// enrollment this replica happens to receive first, which is the whole property.
+// The auth package has this test over records; this one has it over the SQL that
+// counts rows, because the two are separate implementations of one ordering and
+// only one of them was covered.
+func TestTwoEnrollmentsAtOneHLCAreSeparatedByTheOpID(t *testing.T) {
+	ctx := context.Background()
+	_, ws := itemTestApp(t)
+
+	inv, err := ws.Invite(ctx, auth.InviteOptions{
+		Role: auth.RoleEditor, Expires: time.Hour, MaxUses: 1,
+	})
+	if err != nil {
+		t.Fatalf("mint a single-use invitation: %v", err)
+	}
+
+	at := HLC(PackHLC(wallNow(ws)+1_000, 0))
+	first, second := newStranger(t), newStranger(t)
+	low := enrollEnvelope(t, ws, first, inv, at)
+	high := enrollEnvelope(t, ws, second, inv, at)
+	if bytes.Compare(low.OpID[:], high.OpID[:]) > 0 {
+		low, high = high, low
+	}
+
+	// The one that loses on op id arrives first and is admitted, because at that
+	// moment nothing precedes it.
+	if got, err := ws.Apply(ctx, high); err != nil || got != Applied {
+		t.Fatalf("the higher-sorting enrollment applied as %v, %v; want Applied", got, err)
+	}
+	if got, err := ws.Apply(ctx, low); err != nil || got != Applied {
+		t.Fatalf("the lower-sorting enrollment applied as %v, %v; want Applied — an HLC tie is "+
+			"broken by the op id, not by which one was seen first", got, err)
+	}
+
+	if role, ok := memberRole(t, ws, ReplicaID(low.ReplicaID)); !ok || role != auth.RoleEditor {
+		t.Errorf("the lower op id holds (%s, %v), want the one seat", role, ok)
+	}
+	if role, ok := memberRole(t, ws, ReplicaID(high.ReplicaID)); ok {
+		t.Errorf("the higher op id still holds %s against max_uses = 1 — the HLC tie was "+
+			"resolved by arrival order, so two replicas that received these in opposite "+
+			"orders would name different members", role)
+	}
+	if applied, held := opApplied(t, ws, OpID(high.OpID)); !held || applied {
+		t.Errorf("the displaced enrollment is held=%v applied=%v, want retained and unapplied",
+			held, applied)
+	}
+}
+
+// An arrival takes one seat, so it can cost at most one — and the enrollment it
+// costs is the last, not every enrollment above it.
+//
+// The admitted enrollments below a given one number 0, 1, 2, … in order, so
+// inserting one raises every later count by exactly one and only the last can
+// cross the cap. Two things fail here and nowhere else: a pass that decided the
+// whole candidate set against the state it started in would quarantine both of
+// the enrollments above the arrival, and a count that included the enrollment it
+// is being asked about would push every one of them one seat too far.
+func TestAnArrivingEnrollmentCostsAtMostOneSeat(t *testing.T) {
+	ctx := context.Background()
+	_, ws := itemTestApp(t)
+
+	inv, err := ws.Invite(ctx, auth.InviteOptions{
+		Role: auth.RoleEditor, Expires: time.Hour, MaxUses: 2,
+	})
+	if err != nil {
+		t.Fatalf("mint a two-use invitation: %v", err)
+	}
+
+	base := wallNow(ws) + 1_000
+	early, middle, late := newStranger(t), newStranger(t), newStranger(t)
+	envs := map[string]oplog.Envelope{
+		"early":  enrollEnvelope(t, ws, early, inv, HLC(PackHLC(base, 0))),
+		"middle": enrollEnvelope(t, ws, middle, inv, HLC(PackHLC(base+10, 0))),
+		"late":   enrollEnvelope(t, ws, late, inv, HLC(PackHLC(base+20, 0))),
+	}
+
+	// The two later ones arrive first and fill the invitation, which is the
+	// state a partition produces: neither has seen the earliest redemption.
+	for _, name := range []string{"middle", "late"} {
+		if got, err := ws.Apply(ctx, envs[name]); err != nil || got != Applied {
+			t.Fatalf("the %s enrollment applied as %v, %v; want Applied", name, got, err)
+		}
+	}
+	if got, err := ws.Apply(ctx, envs["early"]); err != nil || got != Applied {
+		t.Fatalf("the earliest enrollment applied as %v, %v; want Applied", got, err)
+	}
+
+	for _, name := range []string{"early", "middle"} {
+		if role, ok := memberRole(t, ws, ReplicaID(envs[name].ReplicaID)); !ok || role != auth.RoleEditor {
+			t.Errorf("the %s enrollment holds (%s, %v), want one of the two seats — an arrival "+
+				"displaced more than the one seat it took", name, role, ok)
+		}
+	}
+	if role, ok := memberRole(t, ws, ReplicaID(envs["late"].ReplicaID)); ok {
+		t.Errorf("the latest enrollment still holds %s against max_uses = 2", role)
+	}
+}
+
+// enrollEnvelope signs one enrollment the way a joining device does: the
+// envelope by the device's own key, which proves possession and confers nothing,
+// and the payload by the invitation's key, which is what an admin delegated
+// (DESIGN.md §9.5). [Workspace.Enroll] is the same two signatures and cannot be
+// used here, because it authors at the workspace's own clock and these tests
+// need two enrollments at one reading.
+func enrollEnvelope(t *testing.T, ws *Workspace, s stranger, inv auth.Invite, at HLC) oplog.Envelope {
+	t.Helper()
+	e := auth.Enroll{InviteID: inv.ID, ReplicaID: auth.ReplicaID(s.pub)}
+	copy(e.InviteSig[:], ed25519.Sign(inv.Priv, e.SigningInput(oplog.WorkspaceID(ws.ID()))))
+	return s.op(t, ws, 1, KindAuthEnroll, e.Marshal(), at)
+}
+
+// The other direction, which must stay as it was: an enrollment arriving *above*
+// one already admitted changes nothing about the one below it. The pass examines
+// the enrollments an arrival can have displaced, and the ones below it are not
+// among them — a pass that re-examined everything would un-apply the seat holder
+// the moment a second device tried to take it.
+func TestALaterEnrollmentDisplacesNothing(t *testing.T) {
+	ctx := context.Background()
+	devs := devices(t, 3)
+	owner, first, second := devs[0], devs[1], devs[2]
+
+	inv, err := owner.Invite(ctx, auth.InviteOptions{
+		Role: auth.RoleEditor, Expires: time.Hour, MaxUses: 1,
+	})
+	if err != nil {
+		t.Fatalf("mint a single-use invitation: %v", err)
+	}
+	if err := first.Enroll(ctx, inv); err != nil {
+		t.Fatalf("the first redemption: %v", err)
+	}
+	if err := second.Enroll(ctx, inv); err != nil {
+		t.Fatalf("the second redemption: %v", err)
+	}
+
+	if got := deliver(t, second, lastOpOfKind(t, second, KindAuthEnroll), first); got != Quarantined {
+		t.Fatalf("the later redemption applied as %v at the seat holder, want Quarantined", got)
+	}
+	if role, ok := memberRole(t, first, first.impl.replicaID); !ok || role != auth.RoleEditor {
+		t.Errorf("the seat holder is now (%s, %v) — a later enrollment displaced the earlier one",
+			role, ok)
 	}
 }
 

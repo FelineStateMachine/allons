@@ -115,8 +115,10 @@ type RevokedRow struct {
 	// Effective is the HLC from which nothing signed by this key counts.
 	Effective uint64 `json:"effective_hlc"`
 	// Retroactive reports that the revocation reaches back before the operation
-	// that ordered it — §9.4's stolen laptop. It is always false at v0.2.0 and
-	// the panel says why: Workspace.RevokeDevice takes no HLC.
+	// that ordered it — §9.4's stolen laptop, which is the case this whole
+	// panel exists to make visible. Reachable from the public API since
+	// Workspace.RevokeDevice gained its effective-HLC parameter; it was always
+	// false before that, and the panel said so.
 	Retroactive bool   `json:"retroactive"`
 	Reason      string `json:"reason,omitempty"`
 	RevokedBy   string `json:"revoked_by"`

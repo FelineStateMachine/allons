@@ -257,7 +257,7 @@ func TestRevokeDeviceRemovesTheMember(t *testing.T) {
 	if err := ws.Grant(ctx, ReplicaID(peer.pub), auth.RoleEditor); err != nil {
 		t.Fatal(err)
 	}
-	if err := ws.RevokeDevice(ctx, ReplicaID(peer.pub), "laptop stolen at the airport"); err != nil {
+	if err := ws.RevokeDevice(ctx, ReplicaID(peer.pub), 0, "laptop stolen at the airport"); err != nil {
 		t.Fatalf("revoke: %v", err)
 	}
 	if role, ok := memberRole(t, ws, ReplicaID(peer.pub)); ok {

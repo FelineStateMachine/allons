@@ -74,7 +74,7 @@ func TestFaultMatrixRevokedDeviceKeepsWritingInItsOwnPartition(t *testing.T) {
 
 	// The partition. Nothing is delivered from here until the heal below.
 	m.at(3 * time.Millisecond)
-	if err := alice.ws.RevokeDevice(context.Background(), bob.replica, "laptop stolen"); err != nil {
+	if err := alice.ws.RevokeDevice(context.Background(), bob.replica, 0, "laptop stolen"); err != nil {
 		t.Fatalf("alice revoking bob: %v", err)
 	}
 
@@ -210,7 +210,7 @@ func TestFaultMatrixAGrantAndARevocationAreConcurrent(t *testing.T) {
 	// and each authors its first operation of that millisecond.
 	m.at(10 * time.Millisecond)
 	grant(t, alice, carol.replica, auth.RoleEditor)
-	if err := bob.ws.RevokeDevice(context.Background(), carol.replica, "key exposed"); err != nil {
+	if err := bob.ws.RevokeDevice(context.Background(), carol.replica, 0, "key exposed"); err != nil {
 		t.Fatalf("bob revoking carol: %v", err)
 	}
 
@@ -255,33 +255,26 @@ func TestFaultMatrixAGrantAndARevocationAreConcurrent(t *testing.T) {
 func TestFaultMatrixAnInvitationIsRedeemedTwiceAgainstMaxUsesOne(t *testing.T) {
 	t.Parallel()
 
-	// Skipped because it FAILS, and the property it asserts is the correct one.
-	//
 	// DESIGN.md:1694 says `Invite.max_uses` "is advisory: peers refuse
 	// enrollments beyond it once they have observed that many, which converges
-	// but does not prevent a concurrent overuse". The second clause is
-	// implemented. The first is false: `EnrollmentsBefore` counts records
-	// strictly earlier in HLC order, which is a pure function of the *complete*
-	// record set — but the verdict is reached on a partial one and never
-	// revisited, so it depends on arrival order.
+	// but does not prevent a concurrent overuse". This row is the first clause,
+	// and it is worth recording that the sentence was false when this test was
+	// first written — the row failed, and it failed on the first run the fault
+	// matrix ever had.
 	//
-	// Concretely, with bob enrolling before carol: on carol's replica carol's
-	// own enrollment applies first, counts nothing below it, and is admitted;
-	// bob's earlier one then arrives and is admitted too. On alice's, bob's
-	// arrives first and carol's is then quarantined. The mesh reaches a fixed
-	// point in permanent disagreement about who is a member. A quarantine is
-	// recoverable because the drain re-examines it; an *admission* is not,
-	// because nothing un-applies an operation except §9.4's pass, which only a
-	// Revoke triggers.
+	// What was wrong: the cap counted records strictly below the arrival's HLC.
+	// That is a pure function of the *complete* record set, but the verdict was
+	// reached on a partial one and never revisited, so it depended on arrival
+	// order. With bob enrolling before carol, carol's replica applied carol's
+	// own enrollment first, counted nothing below it, admitted it, and then
+	// admitted bob's earlier one too; alice saw bob's first and quarantined
+	// carol's. A fixed point, in permanent disagreement about who is a member.
 	//
-	// The owner's decision is the deterministic reading — the first N by
-	// (HLC, op_id) are admitted and the rest quarantined, re-evaluated as
-	// records arrive — which needs §9.4's trigger extended beyond Revoke. This
-	// test is left written exactly as it should pass, and skipped rather than
-	// weakened, so that un-skipping it is the whole of the acceptance check.
-	// See ROADMAP's carried-forward row "max_uses does not converge".
-	t.Skip("max_uses does not converge; the fix is scheduled — see ROADMAP")
-
+	// The asymmetry underneath it is the part worth remembering: a quarantine is
+	// recoverable, because the drain re-examines it when more of the log
+	// arrives. An *admission* is not — nothing un-applies an applied operation
+	// except §9.4's pass, and that pass was triggered only by a Revoke. So the
+	// fix had to give §9.4 a second trigger, not just a better count.
 	m := newMesh(t, "alice", "bob", "carol")
 	alice, bob, carol := m.node("alice"), m.node("bob"), m.node("carol")
 

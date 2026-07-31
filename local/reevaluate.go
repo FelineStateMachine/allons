@@ -14,7 +14,8 @@ import (
 	"github.com/FelineStateMachine/allons/local/oplog"
 )
 
-// DESIGN.md §9.4's retroactive re-evaluation pass: the stolen laptop.
+// DESIGN.md §9.4's retroactive re-evaluation pass: the stolen laptop, and the
+// one other arrival that can un-authorize an operation already applied.
 //
 // "Mallory's laptop is stolen at T; the admin revokes at T+1h with
 // `effective_hlc = T`; but Bob already applied Mallory's ops from T+30m." The
@@ -31,6 +32,54 @@ import (
 //	and recomputes the affected entities from the log — bounded by the current
 //	epoch … It runs in one transaction, emits `local:workspace-changed`, and
 //	logs an audit record.
+//
+// # Why a `Revoke` is not the only trigger
+//
+// §9.4 names the revocation because that is the scenario it is written about,
+// and taking the trigger as the whole of the rule cost convergence. There is a
+// second arrival that makes an applied operation unauthorized, and it is
+// §9.5's usage cap: the enrollments against an invitation are admitted in
+// (HLC, op_id) order up to `max_uses`, so an enrollment arriving *below* one
+// already admitted takes its seat. Two devices redeeming a single-use link
+// across a partition reach that state on purpose — it is the case DESIGN calls
+// out — and without this pass they stayed there, each replica admitting
+// whichever enrollment it happened to see first, forever. A quarantine is
+// recoverable because the drain re-examines it; an admission is only
+// recoverable here.
+//
+// So the trigger is "an operation whose arrival can invalidate one already
+// applied", of which this build knows two. Both reach the same three steps: ask
+// [Tx.authorize] again about the operations the arrival can have reached,
+// un-apply the ones it no longer admits, and recompute. Neither trigger has a
+// rule of its own — the answer is auth.Authorize's in both cases, which is what
+// keeps the pass from being a second implementation of authorization.
+//
+// # Termination
+//
+// A pass runs inside the transaction that applied the arriving operation and
+// only ever moves `applied` from 1 to 0. It never applies anything, so no
+// reducer runs, so no pass is re-entered: the recursion a trigger could
+// otherwise cause does not exist as a code path. Within one pass the candidate
+// set is read once and each candidate is examined once, so the work is bounded
+// by the operations the arrival reaches.
+//
+// Across the mesh the enrollment trigger terminates because the order it admits
+// by is fixed. Let T be the first `max_uses` enrollments against an invitation
+// in (HLC, op_id) order over the operations that will ever exist. An enrollment
+// in T has fewer than `max_uses` predecessors *in total*, so its count can never
+// reach the cap and it is never un-applied. An enrollment outside T has at least
+// `max_uses` predecessors, all in T, so it is un-applied as soon as they have
+// all arrived and is never re-admitted afterwards — the drain re-examines it and
+// gets the same answer. Each arrival therefore moves the admitted set strictly
+// towards T and never away from it, and there is nothing for two enrollments to
+// oscillate about: the order between them does not depend on which is applied.
+//
+// One arrival un-applies at most one enrollment, which is worth stating because
+// it bounds the cost rather than the termination. The admitted enrollments below
+// a given one number 0, 1, 2, … in order, so inserting one raises every later
+// count by exactly one and only the last can cross the cap. The pass does not
+// rely on that — it re-asks the question after each un-apply, so it reaches the
+// same fixed point from a state no sequence of arrivals could have produced.
 //
 // # Why the recompute is not scoped to the affected entities
 //
@@ -132,8 +181,23 @@ func (w *Workspace) UnrecoverableRevocations(ctx context.Context) ([]Unrecoverab
 	return out, nil
 }
 
+// withdrawal is one subject whose authority a pass took away, and the operations
+// it un-applied on the strength of that.
+//
+// It exists so the diagnostic and the audit line can name a subject and a moment
+// rather than a list of op ids. A revocation produces exactly one; a displaced
+// enrollment produces one per device that lost its seat, which is one in every
+// case an arrival can construct (see the file comment's bound) and is written as
+// a set anyway, because a pass that assumed the count would be wrong in exactly
+// the state nobody tests.
+type withdrawal struct {
+	subject   auth.SubjectKey
+	effective auth.HLC
+	ops       []string
+}
+
 // reevaluate runs §9.4's pass for an operation that has just reduced, and does
-// nothing at all for the operations that are not a revocation.
+// nothing at all for the operations that cannot invalidate one already applied.
 //
 // It is called from both apply paths — tx.apply and the quarantine drain — for
 // the reason the drain's authorization is: a revocation that arrived while this
@@ -142,9 +206,19 @@ func (w *Workspace) UnrecoverableRevocations(ctx context.Context) ([]Unrecoverab
 // two paths would leave a workspace whose state depends on when the revocation
 // happened to become readable.
 func (tx *Tx) reevaluate(h OpHeader, payload []byte) error {
-	if h.Kind != KindAuthRevoke {
+	switch h.Kind {
+	case KindAuthRevoke:
+		return tx.reevaluateRevoked(h, payload)
+	case KindAuthEnroll:
+		return tx.reevaluateDisplaced(h, payload)
+	default:
 		return nil
 	}
+}
+
+// reevaluateRevoked is §9.4 as written: the operations of the key a revocation
+// names, at or above its effective HLC.
+func (tx *Tx) reevaluateRevoked(h OpHeader, payload []byte) error {
 	v, err := auth.UnmarshalRevoke(payload)
 	if err != nil {
 		// Unreachable: the reducer decoded the same bytes a moment ago, and
@@ -162,49 +236,157 @@ func (tx *Tx) reevaluate(h OpHeader, payload []byte) error {
 	// find applied operations above it, delivered early by a third peer. Running
 	// the query always costs one indexed lookup that usually returns nothing;
 	// conditioning it on the literal sentence would leave those applied.
-	candidates, err := tx.opsReachedBy(v)
+	candidates, err := tx.opsFrom(v.Subject, v.Effective)
 	if err != nil {
 		return err
 	}
-	if len(candidates) == 0 {
-		return nil
+	unapplied, err := tx.unapplyUnauthorized(candidates)
+	if err != nil || len(unapplied) == 0 {
+		return err
+	}
+	return tx.unwind(h, "retroactive revocation", []withdrawal{{
+		subject:   v.Subject,
+		effective: v.Effective,
+		ops:       opIDs(unapplied),
+	}})
+}
+
+// reevaluateDisplaced is the second trigger: an enrollment that has just been
+// admitted takes a seat under §9.5's cap, and the enrollments above it in
+// (HLC, op_id) order may no longer have one.
+//
+// Only the enrollments *above* it are examined. The cap counts predecessors, so
+// an arrival changes the count of the enrollments that sort after it and of no
+// others — asking about the ones below would be asking a question whose answer
+// this operation cannot have changed.
+func (tx *Tx) reevaluateDisplaced(h OpHeader, payload []byte) error {
+	e, err := auth.UnmarshalEnroll(payload)
+	if err != nil {
+		return fmt.Errorf("local: re-evaluate %s: %w", h.Kind, err)
 	}
 
-	// Not every candidate is invalidated. A grant authored after the
-	// revocation's effective HLC re-admits the subject (auth.RevokedAt), and
-	// §9.6 grandfathers capabilities granted under a losing ownership branch, so
-	// "the subject's operations above the effective HLC" is a superset of "the
-	// operations that are no longer authorized". Asking the same question the
-	// apply path asks is what keeps the two answers the same — this pass must
-	// not be a second implementation of authorization any more than the drain is.
-	var doomed []oplog.Envelope
-	for _, env := range candidates {
-		d, err := tx.authorize(headerFrom(env), env.Payload)
+	candidates, err := tx.enrollmentsAfter(e.InviteID, h)
+	if err != nil {
+		return err
+	}
+	displaced, err := tx.unapplyUnauthorized(candidates)
+	if err != nil || len(displaced) == 0 {
+		return err
+	}
+
+	// A device that lost its seat was never a member, so the work it authored
+	// from the moment it enrolled is unauthorized too — the same set §9.4 scans
+	// for a revoked key, reached by a different route. Asked *after* the
+	// enrollment was un-applied, because the membership record it wrote is what
+	// the authorization of those operations reads, and asking first would get
+	// the answer that was true a moment ago.
+	taken := make([]withdrawal, 0, len(displaced))
+	for _, env := range displaced {
+		w := withdrawal{
+			subject:   auth.SubjectKey(env.ReplicaID),
+			effective: auth.HLC(env.HLC),
+			ops:       []string{env.OpID.String()},
+		}
+		theirs, err := tx.opsFrom(w.subject, w.effective)
 		if err != nil {
 			return err
 		}
-		if d.Disposition != auth.Admit {
-			doomed = append(doomed, env)
+		gone, err := tx.unapplyUnauthorized(theirs)
+		if err != nil {
+			return err
 		}
+		w.ops = append(w.ops, opIDs(gone)...)
+		taken = append(taken, w)
 	}
-	if len(doomed) == 0 {
-		return nil
+	return tx.unwind(h, "an enrollment displaced by an earlier redemption of the same invitation", taken)
+}
+
+// unapplyUnauthorized asks the apply path's question about each candidate, in
+// order, and un-applies the ones the answer no longer admits. It returns those.
+//
+// Not every candidate is invalidated. A grant authored after a revocation's
+// effective HLC re-admits the subject (auth.RevokedAt), and §9.6 grandfathers
+// capabilities granted under a losing ownership branch, so "the subject's
+// operations above the effective HLC" is a superset of "the operations that are
+// no longer authorized". Asking the same question the apply path asks is what
+// keeps the two answers the same — this pass must not be a second implementation
+// of authorization any more than the drain is.
+//
+// Each answer is given *after* the un-applies before it, and the interleaving is
+// load-bearing rather than incidental: un-applying an enrollment frees the seat
+// the next candidate is asking about, so a pass that decided the whole set
+// against the state it started in would quarantine every enrollment above the
+// arrival instead of the one that lost.
+func (tx *Tx) unapplyUnauthorized(candidates []oplog.Envelope) ([]oplog.Envelope, error) {
+	var out []oplog.Envelope
+	for _, env := range candidates {
+		d, err := tx.authorize(headerFrom(env), env.Payload)
+		if err != nil {
+			return nil, err
+		}
+		if d.Disposition == auth.Admit {
+			continue
+		}
+		if err := tx.unapply(env); err != nil {
+			return nil, err
+		}
+		out = append(out, env)
+	}
+	return out, nil
+}
+
+// unapply is §9.4's "marks them applied = 0 (quarantined, retained for audit)",
+// and the withdrawal of whatever the operation wrote that authorization reads.
+//
+// Retained is the operative word for the first half — nothing here deletes an
+// operation, and they are re-examined by the quarantine drain like any other
+// quarantined operation, which is what makes a revocation issued in error
+// repairable by a later grant rather than permanent.
+//
+// The second half is `membership_history`, which local/membership.go calls
+// append-only and which is append-only with respect to the *applied* log: every
+// row is derived from an operation that applied, the reducer re-inserts it
+// verbatim if the drain applies it again (ON CONFLICT DO NOTHING), and a row
+// left behind for an un-applied operation is worse than a deleted one in two
+// specific ways. It keeps conferring the role — auth.RoleAt reads records, not
+// `ops` — so a displaced enrollment would go on making its device a member. And
+// §9.5's cap is counted from these rows, so it would go on spending the seat it
+// just lost, which is the divergence this pass exists to end.
+//
+// What it deliberately does not withdraw is the `revocations` row a revoke
+// writes. That table is the sync layer's and is not an authorization input
+// (local/membership.go), and its key is (workspace, key, effective_hlc) — two
+// revocations of one key from one moment share a row, so deleting on behalf of
+// one would silently retract the other. An un-applied revocation is rare enough
+// and the row is inert enough that leaving it is the safer of the two wrongs;
+// it is named here rather than left to be discovered.
+func (tx *Tx) unapply(env oplog.Envelope) error {
+	if _, err := tx.Exec(`UPDATE ops SET applied = 0 WHERE op_id = ?`, OpID(env.OpID)); err != nil {
+		return fmt.Errorf("local: quarantine %s for re-evaluation: %w", env.OpID.Short(), err)
 	}
 
-	// §9.4: "marks them applied = 0 (quarantined, retained for audit)". Retained
-	// is the operative word — nothing here deletes an operation. They are
-	// re-examined by the quarantine drain like any other quarantined operation,
-	// which is what makes a revocation issued in error repairable by a later
-	// grant rather than permanent.
-	ids := make([]string, 0, len(doomed))
-	for _, env := range doomed {
-		if _, err := tx.Exec(`UPDATE ops SET applied = 0 WHERE op_id = ?`, OpID(env.OpID)); err != nil {
-			return fmt.Errorf("local: quarantine %s for retroactive revocation: %w",
-				env.OpID.Short(), err)
-		}
-		ids = append(ids, env.OpID.String())
+	var subject []byte
+	err := tx.QueryRow(`SELECT subject FROM membership_history WHERE workspace_id = ? AND op_id = ?`,
+		tx.ws.id, env.OpID[:]).Scan(&subject)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return nil // an ordinary operation: it wrote no membership record
+	case err != nil:
+		return fmt.Errorf("local: read the membership record of %s: %w", env.OpID.Short(), err)
 	}
+	if _, err := tx.Exec(`DELETE FROM membership_history WHERE workspace_id = ? AND op_id = ?`,
+		tx.ws.id, env.OpID[:]); err != nil {
+		return fmt.Errorf("local: withdraw the membership record of %s: %w", env.OpID.Short(), err)
+	}
+	var key auth.SubjectKey
+	copy(key[:], subject)
+	return refreshMember(tx, key)
+}
 
+// unwind is the half of the pass both triggers share: the operations are already
+// un-applied, and materialized state has to be brought back into step with the
+// log that remains.
+func (tx *Tx) unwind(h OpHeader, trigger string, taken []withdrawal) error {
 	view := newMembershipView(tx.ctx, tx.sqlTx, tx.ws.id)
 	floor := view.EpochFloor()
 	if err := view.Err(); err != nil {
@@ -217,27 +399,30 @@ func (tx *Tx) reevaluate(h OpHeader, payload []byte) error {
 		// this build cannot restore (v0.5.0). Clearing the write model would
 		// destroy exactly the history that cannot be rebuilt, so the pass stops
 		// here, and says so where somebody will find it.
-		rec := UnrecoverableRevocation{
-			Subject:    auth.SubjectKey(v.Subject).String(),
-			Effective:  uint64(v.Effective),
-			RevokedBy:  h.OpID.String(),
-			EpochFloor: uint64(floor),
-			Ops:        ids,
-			Reason: fmt.Sprintf(
-				"the epoch floor is %d, so the log does not reach the whole history of the "+
-					"affected entities and this build cannot restore the snapshot that stands "+
-					"in for it (snapshots arrive at v0.5.0). %d operations are retained "+
-					"unapplied for audit and their effects remain in materialized state",
-				floor, len(ids)),
+		for _, w := range taken {
+			rec := UnrecoverableRevocation{
+				Subject:    w.subject.String(),
+				Effective:  uint64(w.effective),
+				RevokedBy:  h.OpID.String(),
+				EpochFloor: uint64(floor),
+				Ops:        w.ops,
+				Reason: fmt.Sprintf(
+					"%s. The epoch floor is %d, so the log does not reach the whole history of "+
+						"the affected entities and this build cannot restore the snapshot that "+
+						"stands in for it (snapshots arrive at v0.5.0). %d operations are "+
+						"retained unapplied for audit and their effects remain in materialized "+
+						"state", trigger, floor, len(w.ops)),
+			}
+			if err := tx.recordUnrecoverable(rec); err != nil {
+				return err
+			}
+			tx.ws.log.Warn("re-evaluation could not be unwound",
+				slog.String("trigger", trigger),
+				slog.String("subject", w.subject.Short()),
+				slog.Uint64("effective_hlc", uint64(w.effective)),
+				slog.Uint64("epoch_floor", uint64(floor)),
+				slog.Int("ops", len(w.ops)))
 		}
-		if err := tx.recordUnrecoverable(rec); err != nil {
-			return err
-		}
-		tx.ws.log.Warn("retroactive revocation could not be unwound",
-			slog.String("subject", auth.SubjectKey(v.Subject).Short()),
-			slog.Uint64("effective_hlc", uint64(v.Effective)),
-			slog.Uint64("epoch_floor", uint64(floor)),
-			slog.Int("ops", len(ids)))
 		tx.Notify(TopicWorkspaceChanged)
 		return nil
 	}
@@ -256,19 +441,21 @@ func (tx *Tx) reevaluate(h OpHeader, payload []byte) error {
 
 	// What the rebuild did not bring back. With a floor of zero the log is
 	// complete, so an entity that is gone is one whose whole history was
-	// authored by the revoked key — removing it is the point of the pass, not a
-	// failure of it. The set is still computed and logged, because "five notes
-	// disappeared" is the first thing a user will ask about and the audit record
-	// is where the answer has to be.
+	// authored by the un-applied operations — removing it is the point of the
+	// pass, not a failure of it. The set is still computed and logged, because
+	// "five notes disappeared" is the first thing a user will ask about and the
+	// audit record is where the answer has to be.
 	removed := missing(before, after)
 
-	tx.ws.log.Warn("retroactive revocation re-evaluated",
-		slog.String("subject", auth.SubjectKey(v.Subject).Short()),
-		slog.String("revoked_by_op", h.OpID.Short()),
-		slog.Uint64("effective_hlc", uint64(v.Effective)),
-		slog.Int("ops_quarantined", len(ids)),
-		slog.Int("entities_removed", len(removed)),
-		slog.String("reason", v.Reason))
+	for _, w := range taken {
+		tx.ws.log.Warn("re-evaluated the operations of a key that lost its authority",
+			slog.String("trigger", trigger),
+			slog.String("subject", w.subject.Short()),
+			slog.String("ordered_by_op", h.OpID.Short()),
+			slog.Uint64("effective_hlc", uint64(w.effective)),
+			slog.Int("ops_quarantined", len(w.ops)),
+			slog.Int("entities_removed", len(removed)))
+	}
 
 	// §9.4: "emits local:workspace-changed". Every entity in the workspace may
 	// have moved, so this is the event that says so rather than a per-model one.
@@ -276,25 +463,94 @@ func (tx *Tx) reevaluate(h OpHeader, payload []byte) error {
 	return nil
 }
 
-// opsReachedBy reads the operations a revocation reaches: the subject's own, at
-// or above the effective HLC, that this replica has applied.
+func opIDs(envs []oplog.Envelope) []string {
+	out := make([]string, 0, len(envs))
+	for _, env := range envs {
+		out = append(out, env.OpID.String())
+	}
+	return out
+}
+
+// opsFrom reads the operations a withdrawal of authority reaches: the subject's
+// own, at or above the moment its capability stopped covering them, that this
+// replica has applied.
 //
 // Keyed on `replica_id` because that is what "scans `ops` for the subject"
 // means — the subject of a revocation is the key that signed the operations,
 // and an operation names its author there. It is one seek on the
 // (workspace_id, replica_id, seq) unique index followed by a filter, which is
 // the shape available; ops_by_ws_hlc does not lead with the replica.
-func (tx *Tx) opsReachedBy(v auth.Revoke) ([]oplog.Envelope, error) {
+func (tx *Tx) opsFrom(subject auth.SubjectKey, from auth.HLC) ([]oplog.Envelope, error) {
 	rows, err := tx.Query(
 		`SELECT op_id, replica_id, seq, hlc, schema_ver, epoch_id, kind, payload, signature
 		   FROM ops
 		  WHERE workspace_id = ? AND replica_id = ? AND hlc >= ? AND applied = 1
 		  ORDER BY hlc, seq`,
-		tx.ws.id, v.Subject[:], int64(v.Effective))
+		tx.ws.id, subject[:], int64(from))
 	if err != nil {
-		return nil, fmt.Errorf("local: scan the operations a revocation reaches: %w", err)
+		return nil, fmt.Errorf("local: scan the operations a withdrawal of authority reaches: %w", err)
 	}
 	return scanEnvelopes(rows, tx.ws.id)
+}
+
+// enrollmentsAfter reads the applied enrollments against one invitation that
+// sort above the given operation in §9.3's (HLC, op_id) order.
+//
+// Joined through `membership_history` rather than read out of `ops` and decoded,
+// because the invitation an enrollment redeems is in its payload and the
+// question is "which enrollments spent this invitation" — which is what
+// membership_history_invite indexes (0002_identity.sql). Reading `ops` would
+// mean decoding every enrollment in the workspace to find the ones that name
+// this invitation.
+//
+// The ordering is the comparison auth.Precedes makes, spelled in SQL because
+// SQLite compares blobs by memcmp, which is what a Go comparison of the same
+// bytes does. There is one order and this is it written twice, not two orders.
+func (tx *Tx) enrollmentsAfter(id auth.InviteID, h OpHeader) ([]oplog.Envelope, error) {
+	rows, err := tx.Query(
+		`SELECT o.op_id, o.replica_id, o.seq, o.hlc, o.schema_ver, o.epoch_id,
+		        o.kind, o.payload, o.signature
+		   FROM membership_history m
+		   JOIN ops o ON o.workspace_id = m.workspace_id AND o.op_id = m.op_id
+		  WHERE m.workspace_id = ? AND m.invite_id = ? AND m.kind = ?
+		    AND o.applied = 1
+		    AND (m.hlc > ? OR (m.hlc = ? AND m.op_id > ?))
+		  ORDER BY m.hlc, m.op_id`,
+		tx.ws.id, id[:], KindAuthEnroll, int64(h.HLC), int64(h.HLC), h.OpID[:])
+	if err != nil {
+		return nil, fmt.Errorf("local: scan the enrollments against invitation %s: %w", id, err)
+	}
+	return scanEnvelopes(rows, tx.ws.id)
+}
+
+// EnrollmentsPreceding implements [auth.EnrollmentOrder] for the durable view:
+// how many enrollments against this invitation this replica has admitted that
+// sort below (at, op) in §9.3's (HLC, op_id) order.
+//
+// It belongs beside membershipView's other lookups in local/membership.go and is
+// here because that file is another unit's in this change. The cost is
+// EnrollmentsBefore's: one seek and a short range scan on the partial
+// membership_history_invite index, with the tie-break applied to the rows it
+// returns.
+//
+// The operation's own record is never counted — `op_id < op_id` is false — which
+// matters because the pass in this file asks this question about operations that
+// have already applied and whose record is therefore already in the table.
+func (v *membershipView) EnrollmentsPreceding(id auth.InviteID, at auth.HLC, op auth.OpID) int {
+	var n int
+	err := v.q.QueryRowContext(v.ctx,
+		`SELECT COUNT(*) FROM membership_history
+		  WHERE workspace_id = ? AND invite_id = ? AND kind = ?
+		    AND (hlc < ? OR (hlc = ? AND op_id < ?))`,
+		v.ws, id[:], auth.KindEnroll, int64(at), int64(at), op[:]).Scan(&n)
+	if err != nil {
+		v.fail(fmt.Errorf("local: count enrollments against invitation %s: %w", id, err))
+		// Zero would say "the cap is untouched", which admits an enrollment the
+		// cap should have stopped. The largest int says the opposite, and the
+		// opposite of admitting is quarantining, which is recoverable.
+		return int(^uint(0) >> 1)
+	}
+	return n
 }
 
 // rebuildWriteModel clears the tables the fingerprint covers and replays every
